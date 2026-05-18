@@ -1,13 +1,13 @@
-# testiculum — Black-Box Integration Testing Framework for Reticulum
+# testiculum — Black-Box Integration Testing for Reticulum
 
-**Black-box integration tests** for the Reticulum network stack. Spawns real
-daemon processes (Python RNS reference implementation), connects them over
-real UDP/TCP, and verifies full-stack behaviour.
+testiculum has **two modes**:
 
-Like [Complement](https://github.com/matrix-org/complement) for Matrix, but
-for Reticulum networks.
+1. **Native test runner** — spawns real Reticulum daemon processes locally, connects them over real UDP/TCP, and verifies full-stack network behaviour.
+2. **Multi-language Docker daemon** (`daemon/`) — a lightweight HTTP server that spawns language-specific Docker containers for test execution, returning structured results. Supports any language runtime without host-side installation.
 
-## Quick Start
+---
+
+## Quick Start — Native Mode
 
 ```bash
 cd ~/testiculum
@@ -15,8 +15,6 @@ uv run pytest
 ```
 
 Requires Python 3.11+ and the `rns` package (installed automatically by `uv`).
-
-## Status
 
 ### What Works (local subprocess tests)
 
@@ -37,51 +35,118 @@ Requires Python 3.11+ and the `rns` package (installed automatically by `uv`).
 
 ### Known Limitations
 
-**Cross-process UDP announce propagation** between separate RNS instances on
-localhost is unreliable. This is an architectural limitation: two independent
-`RNS.Reticulum()` instances with separate UDP interfaces and `forward_`
-settings don't reliably exchange announces on localhost.
+**Cross-process UDP announce propagation** between separate RNS instances on localhost is unreliable. Two independent `RNS.Reticulum()` instances with separate UDP interfaces don't reliably exchange announces on localhost.
 
-**Workaround:** `seed_peer` injects paths directly into each node's
-`Transport.path_table`, enabling `has_path()` verification without wire-level
-announce propagation. See `testiculum.tests.test_core.test_rnsd_lifecycle.TestSeededDiscovery`.
+**Workaround:** `seed_peer` injects paths directly into each node's `Transport.path_table`. For full multi-node tests (announce propagation, link establishment, data exchange), use the Docker approach: each node in its own container with AutoInterface on a shared bridge network. See `docs/docker.md`.
 
-**For full multi-node tests** (announce propagation, link establishment, data
-exchange), use the Docker approach: each node in its own container with
-AutoInterface on a shared bridge network. See `docs/docker.md`.
+---
+
+## Quick Start — Docker Daemon Mode
+
+**Run tests in any language without installing a runtime on your host.** The daemon is a lightweight HTTP server (`daemon/`) that sits next to your Docker socket and spawns language-specific test runner containers on demand.
+
+### Build images
+
+```bash
+# Build the daemon image (~172 MB)
+docker build -t testiculum-daemon:latest -f daemon/Dockerfile.daemon daemon/
+
+# Build the multi-runtime runner image (~1.2 GB; Python 3 + Node 22 + Java 21 + Go 1.22)
+docker build -t testiculum-runner:latest -f daemon/Dockerfile.runner daemon/
+```
+
+### Start the daemon
+
+```bash
+docker run --rm -p 8080:8080 \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  testiculum-daemon:latest
+```
+
+### Run a test suite
+
+```bash
+# Local path
+curl -X POST http://localhost:8080/api/v1/test \
+  -H 'Content-Type: application/json' \
+  -d '{"project": "/path/to/my-project"}'
+
+# Git URL
+curl -X POST http://localhost:8080/api/v1/test \
+  -H 'Content-Type: application/json' \
+  -d '{"project": "https://github.com/user/repo.git"}'
+```
+
+### Read results
+
+```bash
+curl http://localhost:8080/api/v1/test/<run_id>
+curl http://localhost:8080/api/v1/test/<run_id>/results    # OutputSchema format
+curl http://localhost:8080/api/v1/test/<run_id>/results.json
+```
+
+For full daemon documentation, see `README.daemon.md` or run `python daemon/daemon.py --help`.
+
+---
 
 ## Project Structure
 
 ```
 testiculum/
-├── pyproject.toml            # Project config (pytest, deps)
-├── conftest.py               # Root pytest config + fixtures
+├── pyproject.toml              # Native test runner project config
+├── conftest.py                 # Root pytest config + fixtures
+├── SPEC.md                     # Generic test execution interface spec
+├── interface.py                # Python Protocol stubs (TestAdapter)
+├── interface.rs                # Rust trait stubs (TestAdapter)
+├── docker-compose.yml          # Docker Compose for daemon + runner
+├── README.md                   # This file
+├── README.daemon.md            # Full daemon documentation
 ├── testiculum/
-│   ├── harness.py            # NodeHarness — orchestrates node lifecycle
-│   ├── topology.py           # Topology loader + dataclasses
-│   ├── api_client.py         # Async JSON-line TCP client (rsticulumd)
-│   ├── docker_node.py        # Docker container management
-│   ├── nodes/
-│   │   ├── base.py           # Abstract BaseNode
-│   │   ├── rnsd.py           # Python RNS node (subprocess)
-│   │   ├── rsticulumd.py     # rsticulumd node (subprocess + API)
-│   │   └── docker_rnsd.py    # RNS node in Docker container
+│   ├── harness.py              # NodeHarness — orchestrates node lifecycle
+│   ├── topology.py             # Topology loader + dataclasses
+│   ├── api_client.py           # Async JSON-line TCP client (rsticulumd)
+│   ├── docker_node.py          # Docker container management
+│   └── nodes/
+│       ├── base.py             # Abstract BaseNode
+│       ├── rnsd.py             # Python RNS node (subprocess)
+│       ├── rsticulumd.py       # rsticulumd node (subprocess + API)
+│       └── docker_rnsd.py      # RNS node in Docker container
+├── daemon/                     # Multi-language Docker test execution daemon
+│   ├── daemon.py               # aiohttp HTTP server
+│   ├── test_runner.py          # Docker container spawning + result parsing
+│   ├── output_schema.py        # Standardized test result schema
+│   ├── interface_rns.py        # RNS transport adapter interface
+│   ├── language_detector.py    # Auto-detect test framework from files
+│   ├── project_config.py       # Per-project config loader (YAML/JSON/env)
+│   ├── requirements.txt        # Python dependencies
+│   ├── Dockerfile              # → testiculum-daemon image
+│   ├── Dockerfile.runner       # → testiculum-runner image (multi-runtime)
+│   ├── parsers/                # Framework-specific output parsers
+│   │   ├── base.py             # OutputParser protocol
+│   │   ├── factory.py          # ParserFactory (language + framework aware)
+│   │   ├── pytest_parser.py
+│   │   ├── jest_parser.py
+│   │   ├── maven_parser.py
+│   │   ├── go_parser.py
+│   │   └── cargo_parser.py
+│   ├── sample_projects/        # Sample projects for integration tests
+│   └── tests/                  # Daemon unit + integration tests
 ├── tests/
 │   └── test_core/
-│       ├── test_rnsd_lifecycle.py   # Original lifecycle tests
-│       ├── test_new_integration.py  # Seed edge cases, TCP, three-node, harness API
-│       ├── test_unit.py             # Mock-based unit tests (api_client, topology, base node)
-│       └── test_example_new_test.py # Template for writing new tests
+│       ├── test_rnsd_lifecycle.py
+│       ├── test_new_integration.py
+│       ├── test_unit.py
+│       └── test_example_new_test.py
 ├── scripts/
-│   └── node_runner.py        # RNS subprocess JSON protocol handler
+│   └── node_runner.py
 ├── docker/
-│   ├── Dockerfile.rnsd       # Python RNS Docker image
-│   └── Dockerfile.rsticulumd # Rust rsticulumd Docker image
-├── topologies/               # YAML topology examples
-└── docs/                     # Usage, topology reference, Docker guide
+│   ├── Dockerfile.rnsd
+│   └── Dockerfile.rsticulumd
+├── topologies/
+└── docs/
 ```
 
-## Fixtures
+## Fixtures (Native Mode)
 
 | Fixture | Description |
 |---------|-------------|
@@ -94,17 +159,25 @@ testiculum/
 | `harness_three` | Auto-cleaned three-node harness |
 | `harness_three_seeded` | Three-node harness with peer tables pre-seeded |
 
-## Writing Tests
+## Daemon API
 
-See `tests/test_core/test_example_new_test.py` for a working template that demonstrates:
-- Using seeded harness fixtures (`harness_two_seeded`, `harness_three_seeded`)
-- Verifying paths via `has_path`
-- Using topology fixtures directly (`two_rnsd`)
-- Announce roundtrip verification
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/v1/health` | Health check |
+| POST | `/api/v1/test` | Submit a test run |
+| GET | `/api/v1/test` | List recent runs |
+| GET | `/api/v1/test/{run_id}` | Get run status/results |
+| GET | `/api/v1/test/{run_id}/results` | Results in OutputSchema format |
+| GET | `/api/v1/test/{run_id}/results.json` | Results in OutputSchema format |
+| DELETE | `/api/v1/test/{run_id}` | Cancel a queued or running test |
+| POST | `/api/v1/gc` | Garbage-collect old completed runs |
+
+## Writing Tests (Native Mode)
+
+See `tests/test_core/test_example_new_test.py` for a working template:
 
 ```python
 import pytest
-
 
 class TestMyFeature:
     @pytest.mark.asyncio
@@ -115,3 +188,9 @@ class TestMyFeature:
 ```
 
 See `docs/topologies.md` for the YAML topology format and more examples.
+
+## Design Docs
+
+- `SPEC.md` — Generic test execution interface specification (adapter contract, data structures, wire format)
+- `daemon/interface_rns.py` — RNS transport adapter protocol and implementation (runs tests over Reticulum network stack)
+- `daemon/output_schema.py` — Canonical test result OutputSchema definition

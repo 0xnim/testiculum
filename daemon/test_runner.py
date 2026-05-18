@@ -16,7 +16,6 @@ import json
 import logging
 import os
 import shutil
-import subprocess
 import tempfile
 import time
 import uuid
@@ -28,7 +27,11 @@ from typing import Any
 import docker
 import requests
 
+from dulwich import porcelain
+
 from language_detector import LanguageInfo, detect_language
+from output_schema import OutputSchema, derive_overall_status, now_iso
+from parsers.factory import ParserFactory
 from project_config import ProjectConfig, format_command, load_project_config
 
 logger = logging.getLogger(__name__)
@@ -153,6 +156,7 @@ class TestRunner:
         self.runner_image = runner_image
         self.docker_socket = docker_socket
         self._docker = DockerClientManager.get()
+        self._parser_factory = ParserFactory()
 
     async def run(
         self,
@@ -260,7 +264,11 @@ class TestRunner:
             run.container_id = container.id if container else None
 
             # 8. Wait for completion with timeout
-            result = await self._await_container(container, timeout_seconds)
+            result = await self._await_container(
+                container, timeout_seconds,
+                language=lang_info.language,
+                framework=lang_info.framework,
+            )
             run.result = result
             run.status = STATUS_TIMEOUT if result.timed_out else STATUS_COMPLETED
 
@@ -306,31 +314,17 @@ class TestRunner:
             shutil.rmtree(tmpdir, ignore_errors=True)
             return None
 
-        # Assume git URL — clone
-        env = os.environ.copy()
-        env["GIT_TERMINAL_PROMPT"] = "0"  # prevent interactive auth prompts
+        # Assume git URL — clone using dulwich (pure Python, no system git needed)
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "git", "clone", "--depth=1", source,
-                os.path.join(tmpdir, "project"),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
+            dest = os.path.join(tmpdir, "project")
+            await asyncio.get_event_loop().run_in_executor(
+                None,
+                lambda: porcelain.clone(source, dest, depth=1),
             )
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=120
-            )
-            if proc.returncode != 0:
-                logger.error(
-                    "Git clone failed (exit=%s): %s",
-                    proc.returncode, stderr.decode()
-                )
-                shutil.rmtree(tmpdir, ignore_errors=True)
-                return None
             logger.debug("Cloned git repo %s", source)
-            return os.path.join(tmpdir, "project")
-        except asyncio.TimeoutError:
-            logger.error("Git clone timed out: %s", source)
+            return dest
+        except Exception as e:
+            logger.error("Git clone failed: %s", e)
             shutil.rmtree(tmpdir, ignore_errors=True)
             return None
 
@@ -390,6 +384,8 @@ class TestRunner:
         self,
         container: docker.models.containers.Container,
         timeout_seconds: int,
+        language: str = "",
+        framework: str = "",
     ) -> TestResult:
         """Wait for container to finish, capture output, parse result."""
         start = time.monotonic()
@@ -426,7 +422,10 @@ class TestRunner:
             pass
 
         # Parse structured output from stdout (if in JSON format)
-        result = self._parse_test_output(stdout_log, stderr_log, exit_code, duration_ms, timed_out)
+        result = self._parse_test_output(
+            stdout_log, stderr_log, exit_code, duration_ms, timed_out,
+            language=language, framework=framework,
+        )
         return result
 
     def _parse_test_output(
@@ -436,17 +435,42 @@ class TestRunner:
         exit_code: int,
         duration_ms: int,
         timed_out: bool,
+        language: str = "",
+        framework: str = "",
     ) -> TestResult:
         """Parse test output into structured TestResult.
 
-        First tries to find JSON in stdout (pytest JSON report, jest --json, etc.).
-        Falls back to regex-based parsing of common output formats.
-        Checks both stdout and stderr since different runners use different streams.
+        Tries structured parsers first (via ParserFactory), then falls back
+        to inline regex-based parsing.  The ParserFactory produces richer
+        OutputSchema-compatible results with individual test entries.
         """
+        # 1. Try structured parsers (language/framework aware)
+        parser = self._parser_factory.get_parser(
+            language=language, framework=framework,
+            stdout=stdout, stderr=stderr,
+        )
+        if parser:
+            schema = parser.parse(
+                stdout, stderr, exit_code, duration_ms, timed_out,
+            )
+            return TestResult(
+                passed=schema.passed,
+                failed=schema.failed,
+                skipped=schema.skipped,
+                errors=schema.errors,
+                total=schema.total,
+                exit_code=exit_code,
+                duration_ms=duration_ms,
+                stdout_log=stdout,
+                stderr_log=stderr,
+                timed_out=schema.status == "error" or timed_out,
+                error_message=None if schema.status in ("pass", "fail", "skipped") else schema.status,
+            )
+
+        # 2. Try to find and parse JSON report block (framework-agnostic)
         # Combine for parsing purposes only (some runners output to stderr)
         combined = stdout + "\n" + stderr
 
-        # Try to find and parse JSON report block
         json_result = self._extract_json_report(stdout)
         if json_result:
             return json_result

@@ -30,6 +30,10 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY daemon.py /app/daemon.py
 COPY test_runner.py /app/test_runner.py
 COPY language_detector.py /app/language_detector.py
+COPY project_config.py /app/project_config.py
+COPY output_schema.py /app/output_schema.py
+COPY interface_rns.py /app/interface_rns.py
+COPY parsers/ /app/parsers/
 
 WORKDIR /app
 

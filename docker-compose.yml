@@ -1,0 +1,73 @@
+# testiculum — multi-language test execution via Docker sidecars.
+#
+# This compose file sets up:
+#   1. testiculum-daemon  — HTTP server that receives test requests
+#   2. testiculum-runner  — multi-runtime image for executing tests
+#
+# The daemon mounts the host Docker socket so it can spawn sibling
+# runner containers for test execution. Runner images are built locally
+# so the daemon can find them on the sibling network.
+#
+# Usage:
+#   docker compose build --pull
+#   docker compose up -d
+#   curl http://localhost:8080/api/v1/health
+#
+# Submit a test run (local project path):
+#   curl -X POST http://localhost:8080/api/v1/test \
+#     -H 'Content-Type: application/json' \
+#     -d '{"project": "/path/to/your/project"}'
+#
+# Submit a test run (git URL):
+#   curl -X POST http://localhost:8080/api/v1/test \
+#     -H 'Content-Type: application/json' \
+#     -d '{"project": "https://github.com/user/repo.git"}'
+#
+# To add a different language runtime (e.g., Rust, .NET), extend the
+# runner image with a separate Dockerfile, or use a sidecar container
+# approach with shared volumes (see: advanced-sidecar pattern below).
+
+services:
+  daemon:
+    build:
+      context: ./daemon
+      dockerfile: Dockerfile.daemon
+    image: testiculum-daemon:latest
+    container_name: testiculum-daemon
+    ports:
+      - "8080:8080"
+    volumes:
+      # Mount the host Docker socket so the daemon can create sibling containers
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - TESTICULUM_RUNNER_IMAGE=testiculum-runner:latest
+      - LOG_LEVEL=INFO
+    restart: unless-stopped
+
+  runner-builder:
+    # One-shot service to build the runner image.
+    # The daemon doesn't build images — it expects the runner to exist.
+    # Run this first, or include in your CI pipeline.
+    build:
+      context: ./daemon
+      dockerfile: Dockerfile.runner
+    image: testiculum-runner:latest
+    container_name: testiculum-runner-builder
+    profiles:
+      - build
+    command: ["echo", "Runner image built. Use 'docker compose run --rm runner-builder' to rebuild."]
+
+  # ── Advanced: sidecar containers for custom runtimes ──────────────────
+  # If you need a language not in the default testiculum-runner (e.g. Rust,
+  # .NET, Elixir), mount the project volume into a sidecar container that
+  # the daemon can address via a shared network or volume.
+  #
+  # Example — Rust sidecar:
+  # rust-runner:
+  #   image: rust:1.80-slim
+  #   profiles:
+  #     - rust
+  #   volumes:
+  #     - project-workspace:/workspace:ro
+  #   working_dir: /workspace
+  #   entrypoint: ["cargo", "test"]

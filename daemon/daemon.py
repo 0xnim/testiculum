@@ -34,6 +34,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from output_schema import OutputSchema, derive_overall_status, now_iso
 from test_runner import (
     DEFAULT_TIMEOUT_SECONDS,
     RUNNER_IMAGE_DEFAULT,
@@ -221,6 +222,48 @@ class DaemonHandler:
             "error": run.error,
         })
 
+    @staticmethod
+    def _result_to_output_schema(run) -> dict | None:
+        """Convert a run's result to OutputSchema format."""
+        if not run.result:
+            return None
+        schema = OutputSchema(
+            status=derive_overall_status(
+                run.result.passed, run.result.failed,
+                run.result.errors, run.result.skipped,
+            ),
+            total=run.result.total,
+            passed=run.result.passed,
+            failed=run.result.failed,
+            errors=run.result.errors,
+            skipped=run.result.skipped,
+            started_at=now_iso(),
+            finished_at=now_iso(),
+            duration_sec=run.result.duration_ms / 1000.0 if run.result.duration_ms else 0.0,
+        )
+        return schema.to_dict()
+
+    async def handle_results(self, request: web.Request) -> web.Response:
+        """Return results in OutputSchema format."""
+        run_id = request.match_info.get("run_id")
+        run = self.manager.get_run(run_id)
+        if run is None:
+            return web.json_response(
+                {"error": f"Run '{run_id}' not found"}, status=404
+            )
+        output = self._result_to_output_schema(run)
+        if output is None:
+            return web.json_response({
+                "run_id": run_id,
+                "status": run.status,
+                "result": None,
+            })
+        return web.json_response({
+            "run_id": run_id,
+            "status": run.status,
+            "output_schema": output,
+        })
+
 
 # ── Server ──────────────────────────────────────────────────────────────────
 
@@ -242,6 +285,8 @@ def create_app(
     app.router.add_post("/api/v1/test", handler.handle_submit)
     app.router.add_get("/api/v1/test", handler.handle_list)
     app.router.add_get("/api/v1/test/{run_id}", handler.handle_status)
+    app.router.add_get("/api/v1/test/{run_id}/results", handler.handle_results)
+    app.router.add_get("/api/v1/test/{run_id}/results.json", handler.handle_results)
     app.router.add_delete("/api/v1/test/{run_id}", handler.handle_cancel)
     app.router.add_post("/api/v1/gc", handler.handle_gc)
 
