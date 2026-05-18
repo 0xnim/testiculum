@@ -1,0 +1,13 @@
+name: "two-node-tcp"
+network:
+  type: tcp_pair
+  ports: [24201]
+nodes:
+  - name: alice
+    type: rnsd
+    interface: tcp_server
+    bind: "127.0.0.1:24201"
+  - name: bob
+    type: rnsd
+    interface: tcp_client
+    forward: "127.0.0.1:24201"

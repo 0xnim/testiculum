@@ -1,0 +1,28 @@
+# testiculum rsticulumd image — Rust daemon for integration testing.
+#
+# Multi-stage: builds rsticulumd from source, then packages in slim image.
+#
+# Build:  docker build -t testiculum-rsticulumd -f Dockerfile.rsticulumd \
+#           --build-context rsticulum=~/new_internet .
+# Run:    docker run --rm -i testiculum-rsticulumd /config/daemon.toml
+
+# ── Stage 1: Build ──────────────────────────────────────────────────────
+FROM rust:bookworm AS builder
+
+# Copy rsticulum workspace
+COPY ../ /app/
+WORKDIR /app
+
+# Build daemon binary (release for smaller images)
+RUN cargo build --package rsticulum-daemon --bin rsticulumd --release -q
+
+# ── Stage 2: Runtime ────────────────────────────────────────────────────
+FROM debian:bookworm-slim
+
+COPY --from=builder /app/target/release/rsticulumd /usr/local/bin/rsticulumd
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+ENTRYPOINT ["rsticulumd"]

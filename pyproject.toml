@@ -1,0 +1,33 @@
+[project]
+name = "testiculum"
+version = "0.1.0"
+description = "Black-box integration test framework for Reticulum networks"
+requires-python = ">=3.11"
+dependencies = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "pyyaml>=6",
+    "docker>=7",
+    "rns>=1.2.8",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest-xdist>=3",
+    "pytest-timeout>=2",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+log_cli = true
+log_cli_level = "INFO"
+markers = [
+    "impl(name): filter by node implementation (rsticulumd, rnsd, all)",
+    "topology(name): filter by topology name",
+]
+
+[dependency-groups]
+dev = [
+    "pytest-cov>=7.1.0",
+]

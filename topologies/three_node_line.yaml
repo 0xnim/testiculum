@@ -1,0 +1,17 @@
+name: "three-node-line"
+network:
+  type: line
+  ports: [24201, 24202, 24203]
+nodes:
+  - name: alpha
+    type: rnsd
+    bind: "127.0.0.1:24201"
+    forward: "127.0.0.1:24202"
+  - name: beta
+    type: rnsd
+    bind: "127.0.0.1:24202"
+    forward: "127.0.0.1:24201"
+  - name: gamma
+    type: rnsd
+    bind: "127.0.0.1:24203"
+    forward: "127.0.0.1:24202"

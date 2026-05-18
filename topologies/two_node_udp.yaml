@@ -1,0 +1,15 @@
+name: "two-node-udp"
+network:
+  type: udp_pair
+  ports: [24201, 24202]
+nodes:
+  - name: alice
+    type: rnsd
+    interface: udp
+    bind: "127.0.0.1:24201"
+    forward: "127.0.0.1:24202"
+  - name: bob
+    type: rnsd
+    interface: udp
+    bind: "127.0.0.1:24202"
+    forward: "127.0.0.1:24201"

@@ -1,0 +1,16 @@
+# testiculum rnsd image — Python RNS reference node for integration testing.
+#
+# Build:  docker build -t testiculum-rnsd -f Dockerfile.rnsd .
+# Run:    docker run --rm -i testiculum-rnsd python node_runner.py /config
+
+FROM python:3.13-slim
+
+# Install RNS from PyPI
+RUN pip install --no-cache-dir rns
+
+# Copy node_runner.py (the JSON stdin/stdout protocol handler)
+COPY scripts/node_runner.py /usr/local/bin/node_runner.py
+RUN chmod +x /usr/local/bin/node_runner.py
+
+# Make node_runner the default entrypoint
+ENTRYPOINT ["python3", "/usr/local/bin/node_runner.py"]
