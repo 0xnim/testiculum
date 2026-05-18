@@ -1,8 +1,13 @@
 """
 Python RNS node — spawns a subprocess running node_runner.py.
 
-Communicates with the subprocess via JSON-line stdin/stdout protocol.
-Also supports creating RNS config files for UDP interfaces with forwarding.
+Communicates with the subprocess via JSON-line stdin/stdout protocol
+(the standard testiculum protocol).
+
+This is a reference implementation of a daemon plugin:
+  - write_config(): creates RNS config files
+  - start(): spawns subprocess, reads identity, creates DaemonNode
+  - (all protocol methods delegated to DaemonNode)
 """
 
 from __future__ import annotations
@@ -15,6 +20,8 @@ import tempfile
 from pathlib import Path
 
 from testiculum.nodes.base import BaseNode
+from testiculum.nodes.daemon_node import DaemonNode
+from testiculum.transport import stdinout_transport
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +29,11 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
 
 
 class RnsNode(BaseNode):
-    """A Python RNS node controlled via stdin/stdout JSON protocol."""
+    """A Python RNS node — delegates protocol to DaemonNode.
+
+    Kept for backward compatibility. New code should use create_rnsd_node()
+    or register via ``testiculum.plugin_registry``.
+    """
 
     def __init__(
         self,
@@ -36,10 +47,14 @@ class RnsNode(BaseNode):
         self.listen_port = listen_port
         self.forward_port = forward_port
         self._config_dir = config_dir
+        self._interface_type = interface_type
+
+        # Underlying daemon node (created on start)
+        self._daemon: DaemonNode | None = None
         self._process: asyncio.subprocess.Process | None = None
+        self._stderr_task: asyncio.Task | None = None
         self._dest_hash_val: str | None = None
         self._api_port: int | None = None
-        self._interface_type = interface_type
 
     @property
     def endpoint(self) -> str:
@@ -47,6 +62,8 @@ class RnsNode(BaseNode):
 
     @property
     def dest_hash(self) -> str | None:
+        if self._daemon and self._daemon.dest_hash:
+            return self._daemon.dest_hash
         return self._dest_hash_val
 
     def _write_rns_config(self, config_dir: str, interface_type: str = "udp") -> str:
@@ -114,16 +131,17 @@ class RnsNode(BaseNode):
         return py_dir
 
     async def start(self) -> None:
-        # Create config dir if not provided
+        # Create config dir
         if not self._config_dir:
             self._config_dir = tempfile.mkdtemp(prefix=f"testiculum-{self.name}-")
         py_dir = self._write_rns_config(self._config_dir, self._interface_type)
 
-        # Find node_runner.py script
+        # Find node_runner.py
         runner = _SCRIPTS_DIR / "node_runner.py"
         if not runner.exists():
-            # Fallback: maybe we're in the rsticulum repo
-            fallback = Path(os.path.expanduser("~/new_internet/tests/testiculum/scripts/node_runner.py"))
+            fallback = Path(
+                os.path.expanduser("~/new_internet/tests/testiculum/scripts/node_runner.py")
+            )
             if fallback.exists():
                 runner = fallback
             else:
@@ -131,7 +149,7 @@ class RnsNode(BaseNode):
                     f"node_runner.py not found at {runner} or {fallback}"
                 )
 
-        # Spawn Python node with RSTICULUM_UDP_PORT env var for LRPROOF patching
+        # Spawn subprocess
         env = os.environ.copy()
         if self.forward_port:
             env["RSTICULUM_UDP_PORT"] = str(self.forward_port)
@@ -144,11 +162,15 @@ class RnsNode(BaseNode):
             env=env,
         )
 
-        # Wait for "ready" message
-        line = await asyncio.wait_for(
-            self._process.stdout.readline(), timeout=30.0
+        # Create DaemonNode with stdin/stdout transport
+        transport = stdinout_transport(self._process, name=self.name)
+        self._daemon = DaemonNode(
+            name=self.name,
+            transport=transport,
         )
-        ready = json.loads(line.decode())
+
+        # Read ready message (DaemonNode.start() reads it)
+        ready = await self._daemon.transport.recv(timeout=30.0)
         assert ready.get("op") == "ready", f"Expected ready, got: {ready}"
 
         self._identity_hex = ready["hexhash"]
@@ -176,28 +198,19 @@ class RnsNode(BaseNode):
         except Exception:
             pass
 
-    async def _send_cmd(self, cmd: dict) -> dict:
-        """Send a JSON command and read one response line."""
-        assert self._process and self._process.stdin
-        line = json.dumps(cmd) + "\n"
-        self._process.stdin.write(line.encode())
-        await self._process.stdin.drain()
-
-        raw = await asyncio.wait_for(
-            self._process.stdout.readline(), timeout=15.0
-        )
-        return json.loads(raw.decode())
-
     async def stop(self) -> None:
-        if self._process:
+        if self._daemon:
             try:
-                await self._send_cmd({"op": "stop"})
+                await self._daemon.stop()
             except Exception:
                 pass
+            self._daemon = None
+
+        if self._process:
             try:
                 self._process.terminate()
             except ProcessLookupError:
-                pass  # process already exited
+                pass
             try:
                 await asyncio.wait_for(self._process.wait(), timeout=5.0)
             except asyncio.TimeoutError:
@@ -214,49 +227,58 @@ class RnsNode(BaseNode):
 
         logger.info("rnsd [%s] stopped", self.name)
 
-    # ── Operations ───────────────────────────────────────────────────────
+    # ── Operations delegated to DaemonNode ─────────────────────────────────
 
     async def announce(self, app_name: str = "test") -> dict:
-        resp = await self._send_cmd({"op": "announce", "app_name": app_name})
-        self._dest_hash_val = resp.get("dest_hash")
-        return resp
+        assert self._daemon, "Node not started"
+        return await self._daemon.announce(app_name)
 
     async def seed_peer(self, peer: "BaseNode") -> dict:
-        """Seed this node with a path to *peer* via node_runner's path table injection."""
-        return await self._send_cmd({
-            "op": "seed_peer",
-            "target": peer.identity_hex,
-            "endpoint": peer.endpoint,
-        })
+        assert self._daemon, "Node not started"
+        return await self._daemon.seed_peer(peer)
 
     async def peer_count(self) -> int:
-        # Python node tracks announces; approximate via announce table size
-        resp = await self._send_cmd({"op": "announce_table_size"})
-        return resp.get("count", 0)
+        assert self._daemon, "Node not started"
+        return await self._daemon.peer_count()
 
     async def link_count(self) -> int:
-        # Return number of active links (approximate via len of links list)
-        # We track links internally in node_runner.py
-        return 0  # Simplified: node_runner doesn't expose link_count yet
+        assert self._daemon, "Node not started"
+        return await self._daemon.link_count()
 
     async def has_path(self, target_hex: str) -> bool:
-        resp = await self._send_cmd({"op": "has_path", "target": target_hex})
-        return resp.get("result", False)
+        assert self._daemon, "Node not started"
+        return await self._daemon.has_path(target_hex)
 
     async def initiate_link(self, target_hex: str) -> dict:
-        return await self._send_cmd({
-            "op": "initiate_link",
-            "target": target_hex,
-        })
+        assert self._daemon, "Node not started"
+        return await self._daemon.initiate_link(target_hex)
 
     async def send_over_link(self, data_hex: str) -> dict:
-        """Send hex-encoded data over the most recent link."""
-        return await self._send_cmd({
-            "op": "send_over_link",
-            "data_hex": data_hex,
-        })
+        assert self._daemon, "Node not started"
+        return await self._daemon.send_over_link(data_hex)
 
     async def recv_poll(self) -> list[str]:
-        """Poll for received messages (hex-encoded strings)."""
-        resp = await self._send_cmd({"op": "recv_poll"})
-        return resp.get("messages", [])
+        assert self._daemon, "Node not started"
+        return await self._daemon.recv_poll()
+
+
+# ── Plugin factory ─────────────────────────────────────────────────────────
+
+
+def create_rnsd_node(name: str, config, **kwargs) -> RnsNode:
+    """Factory for creating an RnsNode from a NodeConfig.
+
+    Registered as ``impl: rnsd`` in the plugin registry.
+    """
+    bind_host, bind_port_str = config.bind.rsplit(":", 1)
+    bind_port = int(bind_port_str)
+    forward_port = None
+    if config.forward:
+        _, fwd_port = config.forward.rsplit(":", 1)
+        forward_port = int(fwd_port)
+    return RnsNode(
+        name=name or config.name,
+        listen_port=bind_port,
+        forward_port=forward_port,
+        interface_type=config.interface,
+    )

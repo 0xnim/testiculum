@@ -267,3 +267,15 @@ class DockerRnsdNode:
     async def recv_poll(self) -> list[str]:
         resp = await self._send_cmd({"op": "recv_poll"})
         return resp.get("messages", [])
+
+
+# ── Plugin factory ─────────────────────────────────────────────────────────
+
+
+def create_docker_rnsd_node(name: str, config, **kwargs) -> DockerRnsdNode:
+    """Factory for creating a DockerRnsdNode from a NodeConfig.
+
+    Registered as ``impl: docker-rnsd`` in the plugin registry.
+    """
+    image = kwargs.get("image", "testiculum-rnsd")
+    return DockerRnsdNode(name=name or config.name, image=image)

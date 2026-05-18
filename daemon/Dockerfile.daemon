@@ -1,0 +1,42 @@
+# testiculum-daemon — Test orchestration daemon image.
+#
+# Starts an HTTP server that accepts test run requests and spawns
+# runner containers. Requires Docker socket access.
+#
+# Build:  docker build -t testiculum-daemon:latest -f Dockerfile.daemon .
+# Run:    docker run --rm -p 8080:8080 \
+#           -v /var/run/docker.sock:/var/run/docker.sock \
+#           testiculum-daemon:latest
+#
+# From inside the container, the daemon uses the Docker socket to
+# spawn sibling runner containers (testiculum-runner).
+
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+# ── System deps ─────────────────────────────────────────────────────────────
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+# ── Python deps ─────────────────────────────────────────────────────────────
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
+# ── Daemon code ─────────────────────────────────────────────────────────────
+COPY daemon.py /app/daemon.py
+COPY test_runner.py /app/test_runner.py
+COPY language_detector.py /app/language_detector.py
+
+WORKDIR /app
+
+# Default runner image (can be overridden with --runner-image flag)
+ENV TESTICULUM_RUNNER_IMAGE=testiculum-runner:latest
+
+EXPOSE 8080
+
+ENTRYPOINT ["python3", "/app/daemon.py"]
+CMD ["--port", "8080", "--log-level", "INFO"]

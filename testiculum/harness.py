@@ -1,6 +1,10 @@
 """
 NodeHarness — orchestrates node lifecycle for a topology.
 
+Uses the plugin registry to create nodes, making testiculum
+daemon-agnostic. Any daemon registered via
+``testiculum.plugin_registry.register()`` is usable from YAML.
+
 Usage:
     harness = NodeHarness(topo)
     await harness.start_all()
@@ -13,53 +17,60 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from testiculum.nodes import RsticulumNode, RnsNode
+from testiculum import plugin_registry
 
 if TYPE_CHECKING:
+    from testiculum.nodes.base import BaseNode
     from testiculum.topology import Topology, NodeConfig
 
 logger = logging.getLogger(__name__)
 
 
 class NodeHarness:
-    """Manages the lifetime of all nodes in a topology."""
+    """Manages the lifetime of all nodes in a topology.
 
-    def __init__(self, topology: Topology, rsticulum_dir: str | None = None):
+    Args:
+        topology: Topology describing nodes and network.
+        node_factories: Optional dict of impl_name -> factory callable.
+            Overrides the global plugin registry for this harness instance.
+            Pass ``{}`` to restrict to only explicitly provided factories.
+        extra_factory_kwargs: Extra keyword arguments forwarded to every
+            node factory (e.g. rsticulum_dir, docker_image).
+    """
+
+    def __init__(
+        self,
+        topology: Topology,
+        node_factories: dict[str, Any] | None = None,
+        **extra_factory_kwargs: Any,
+    ):
         self.topology = topology
-        self.rsticulum_dir = rsticulum_dir
-        self._nodes: dict[str, RsticulumNode | RnsNode] = {}
+        self._node_factories = node_factories or None
+        self._extra_kwargs = extra_factory_kwargs
+        self._nodes: dict[str, Any] = {}
 
     # ── Node factory ─────────────────────────────────────────────────────
 
-    def _create_node(self, cfg: NodeConfig) -> RsticulumNode | RnsNode:
-        bind_host, bind_port_str = cfg.bind.rsplit(":", 1)
-        bind_port = int(bind_port_str)
-
-        if cfg.impl == "rsticulumd":
-            if cfg.api_port is None:
-                raise ValueError(f"Node '{cfg.name}': rsticulumd requires api_port")
-            return RsticulumNode(
-                name=cfg.name,
-                udp_port=bind_port,
-                api_port=cfg.api_port,
-                rsticulum_dir=self.rsticulum_dir or os.path.expanduser("~/new_internet"),
-            )
-        elif cfg.impl == "rnsd":
-            forward_port = None
-            if cfg.forward:
-                _, fwd_port = cfg.forward.rsplit(":", 1)
-                forward_port = int(fwd_port)
-            return RnsNode(
-                name=cfg.name,
-                listen_port=bind_port,
-                forward_port=forward_port,
-                interface_type=cfg.interface,
-            )
+    def _create_node(self, cfg: NodeConfig) -> Any:
+        """Create a node using the plugin registry (or local overrides)."""
+        # Local factories take precedence over global registry
+        if self._node_factories and cfg.impl in self._node_factories:
+            factory = self._node_factories[cfg.impl]
         else:
-            raise ValueError(f"Unknown node type: {cfg.impl}")
+            try:
+                factory = plugin_registry.registered_types()[cfg.impl]
+            except KeyError:
+                registered = ", ".join(sorted(plugin_registry.registered_types()))
+                raise KeyError(
+                    f"Unknown node type: '{cfg.impl}'. "
+                    f"Registered: [{registered}]. "
+                    f"Use testiculum.plugin_registry.register() to add new types, "
+                    f"or pass node_factories to NodeHarness."
+                )
+
+        return factory(name=cfg.name, config=cfg, **self._extra_kwargs)
 
     # ── Lifecycle ────────────────────────────────────────────────────────
 
@@ -80,7 +91,10 @@ class NodeHarness:
             try:
                 await self._nodes[name].stop()
             except Exception as e:
-                logger.warning("Error stopping node '%s': %s: %s", name, type(e).__name__, e)
+                logger.warning(
+                    "Error stopping node '%s': %s: %s",
+                    name, type(e).__name__, e,
+                )
         self._nodes.clear()
 
     async def seed_all(self) -> None:
@@ -92,7 +106,7 @@ class NodeHarness:
                 logger.info("Seeding %s -> %s", name_a, name_b)
                 await node_a.seed_peer(node_b)
 
-    def __getitem__(self, name: str) -> RsticulumNode | RnsNode:
+    def __getitem__(self, name: str) -> Any:
         return self._nodes[name]
 
     def __contains__(self, name: str) -> bool:
@@ -102,5 +116,5 @@ class NodeHarness:
         return self._nodes.keys()
 
     @property
-    def nodes(self) -> dict[str, RsticulumNode | RnsNode]:
+    def nodes(self) -> dict[str, Any]:
         return dict(self._nodes)

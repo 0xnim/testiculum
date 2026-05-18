@@ -227,3 +227,24 @@ class RsticulumNode(BaseNode):
             key=peer.pub_key,
             endpoint=peer.endpoint,
         )
+
+
+# ── Plugin factory ─────────────────────────────────────────────────────────
+
+
+def create_rsticulumd_node(name: str, config, **kwargs) -> RsticulumNode:
+    """Factory for creating an RsticulumNode from a NodeConfig.
+
+    Registered as ``impl: rsticulumd`` in the plugin registry.
+    """
+    _, bind_port_str = config.bind.rsplit(":", 1)
+    bind_port = int(bind_port_str)
+    if config.api_port is None:
+        raise ValueError(f"Node '{config.name}': rsticulumd requires api_port")
+    rsticulum_dir = kwargs.get("rsticulum_dir", os.path.expanduser("~/new_internet"))
+    return RsticulumNode(
+        name=name or config.name,
+        udp_port=bind_port,
+        api_port=config.api_port,
+        rsticulum_dir=rsticulum_dir,
+    )
