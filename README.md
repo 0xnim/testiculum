@@ -41,7 +41,49 @@ Requires Python 3.11+ and the `rns` package (installed automatically by `uv`).
 
 ---
 
-## Quick Start — Docker Daemon Mode
+## Cross-Daemon Testing Framework
+
+testiculum supports language-agnostic daemon testing via a **plugin architecture**
+and a formal **Reticulum Daemon Test Specification** (docs/RETICULUM_DAEMON_SPEC.md).
+
+### Supported Daemons
+
+| Daemon | Language | Plugin | JSON-line Protocol | Identity | Ann/Link/Data |
+|--------|----------|--------|--------------------|----------|--------------|
+| rnsd | Python | `rnsd` | ✅ stdin/stdout | ✅ | ✅ |
+| rsticulumd | Rust | `rsticulumd` | ✅ TCP API | ✅ | ✅ |
+| goreticulum | Go | `goreticulum` | ❌ (Docker only) | ✅ (logs) | ❌ (UDP fwd) |
+
+### Add a New Daemon
+
+See `docs/adding-a-daemon.md` for the complete guide. In short:
+
+1. Implement the JSON-line protocol in your daemon (see §3.2 of the spec)
+2. Create a Python factory function
+3. Register it: `plugin_registry.register("my-daemon", create_my_daemon)`
+4. Write cross-daemon tests parameterized over `impl:`
+
+### Cross-Daemon Test Suite
+
+```bash
+# Run all cross-daemon tests
+uv run pytest tests/test_cross_daemon.py -v
+
+# Run only one daemon type
+uv run pytest tests/test_cross_daemon.py -k "rnsd" -v
+
+# Run only Tier 1 (core) tests
+uv run pytest tests/test_cross_daemon.py -k "Core" -v
+```
+
+The test suite maps to the spec's four tiers:
+
+| Tier | What it covers | Tests | Status |
+|------|---------------|-------|--------|
+| Tier 1 | Identity, ping, start/stop | test_cross_daemon.py::TestCore* | ✅ All daemons |
+| Tier 2 | Announce, seed_peer, has_path | test_cross_daemon.py::TestDiscovery* | ✅ JSON-line daemons |
+| Tier 3 | Link establish, send/receive | test_cross_daemon.py::TestLinksData* | ✅ JSON-line daemons |
+| Tier 4 | Stress, edge cases | test_cross_daemon.py::TestStress* | ✅ Subprocess daemons |
 
 **Run tests in any language without installing a runtime on your host.** The daemon is a lightweight HTTP server (`daemon/`) that sits next to your Docker socket and spawns language-specific test runner containers on demand.
 

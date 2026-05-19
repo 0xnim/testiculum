@@ -44,6 +44,7 @@ class DockerRnsdNode:
         self._response_queue: list[str] = []
         self._lock = threading.Lock()
         self._reader_thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
 
     @property
     def identity_hex(self) -> str:
@@ -89,7 +90,11 @@ class DockerRnsdNode:
         return config_dir
 
     async def start(self) -> None:
-        """Start the container, attach, wait for ready."""
+        """Start the container, exec_run node_runner, wait for ready.
+
+        Uses exec_run with socket=True (docker-py >=7 compatible) instead of
+        the removed attach(stdin=True) kwarg pattern.
+        """
         # Create per-test network
         self._network_name = f"testiculum-{uuid.uuid4().hex[:8]}"
         try:
@@ -100,11 +105,13 @@ class DockerRnsdNode:
 
         # Create config dir
         self._config_dir = tempfile.mkdtemp(prefix=f"test-{self.name}-")
-        config_mount = self._write_config(self._config_dir)
+        self._write_config(self._config_dir)
 
-        # Start container
+        # Start container with a no-op command so it stays alive but does not
+        # run node_runner as PID 1 (we'll start it via exec_run below).
         self._container = self._client.containers.run(
             image=self.image,
+            command=["tail", "-f", "/dev/null"],
             name=f"tst-{self.name}",
             network=self._network_name,
             volumes={self._config_dir: {"bind": "/config", "mode": "rw"}},
@@ -113,12 +120,18 @@ class DockerRnsdNode:
             remove=True,
         )
 
-        # Attach to stdin/stdout
-        self._socket = self._container.attach(
-            stdin=True, stdout=True, stderr=False, stream=True, logs=False,
+        # Use exec_run to start node_runner with stdin=True, socket=True.
+        # This works in docker-py >=7 (where attach(stdin=True) was removed)
+        # and docker-py <7 alike.
+        exec_result = self._container.exec_run(
+            cmd="python3 /usr/local/bin/node_runner.py /config",
+            stdin=True,
+            socket=True,
         )
+        self._socket = exec_result.output
+        self._stop_event = threading.Event()
 
-        # Start background reader
+        # Start background reader thread
         self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
         self._reader_thread.start()
 
@@ -134,13 +147,29 @@ class DockerRnsdNode:
         )
 
     def _reader_loop(self) -> None:
-        """Read lines from the attach socket into a thread-safe queue."""
+        """Read lines from the exec_run socket into a thread-safe queue.
+
+        Uses os.read() on the raw file descriptor for non-blocking reads,
+        compatible with the raw socket returned by exec_run(socket=True).
+        """
+        import os as _os
+        import select as _select
+
         if not self._socket:
             return
         try:
+            fd = self._socket.fileno()
+            poll = _select.poll()
+            poll.register(fd, _select.POLLIN)
             buf = b""
-            for chunk in self._socket:
-                if isinstance(chunk, bytes):
+            while not self._stop_event.is_set():
+                events = poll.poll(100)  # 100ms timeout for responsiveness
+                for ev_fd, _ev in events:
+                    if ev_fd != fd:
+                        continue
+                    chunk = _os.read(fd, 4096)
+                    if not chunk:
+                        return  # EOF
                     buf += chunk
                     while b"\n" in buf:
                         line, buf = buf.split(b"\n", 1)
@@ -176,12 +205,13 @@ class DockerRnsdNode:
         )
 
     async def _send_cmd(self, cmd: dict, timeout: float = 30.0) -> dict:
-        """Write JSON command to stdin, wait for next JSON response."""
+        """Write JSON command via exec socket, wait for next JSON response."""
         if not self._socket:
             raise RuntimeError("Container not started")
 
+        import os as _os
         payload = json.dumps(cmd) + "\n"
-        self._socket._write(payload.encode())  # Access the underlying socket
+        _os.write(self._socket.fileno(), payload.encode())
 
         # Wait for next JSON line in response queue
         import time
@@ -201,6 +231,7 @@ class DockerRnsdNode:
 
     async def stop(self) -> None:
         """Stop and remove the container."""
+        self._stop_event.set()
         if self._socket:
             try:
                 self._socket.close()
@@ -216,6 +247,10 @@ class DockerRnsdNode:
                     self._container.kill()
                 except Exception:
                     pass
+            try:
+                self._container.remove()
+            except Exception:
+                pass
             self._container = None
 
         # Clean up network

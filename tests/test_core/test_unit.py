@@ -371,4 +371,4 @@ class TestRsticulumNodeStubs:
         node = RsticulumNode(name="ann-stub", udp_port=24050, api_port=24051)
         node._api = MagicMock()
         resp = await node.announce("test_app")
-        assert resp == {"status": "ok"}
+        assert resp.get("status") == "ok", f"expected ok, got {resp}"

@@ -1,0 +1,27 @@
+# Sample YAML topology: go-reticulum UDP pair via Docker
+#
+# Two go-reticulum nodes connected via UDP forwarding inside a
+# shared Docker bridge network. Use with:
+#
+#   from testiculum.topology import load_topology
+#   from testiculum.harness import NodeHarness
+#
+#   topo = load_topology("topologies/go-udp-pair.yaml")
+#   harness = NodeHarness(topo)
+#   await harness.start_all()
+#
+name: "go-udp-pair"
+network:
+  type: shared_udp
+  ports: [50000, 50001]
+
+nodes:
+  - name: alice
+    impl: goreticulum
+    bind: "0.0.0.0:50000"
+    forward: "0.0.0.0:50001"
+
+  - name: bob
+    impl: goreticulum
+    bind: "0.0.0.0:50001"
+    forward: "0.0.0.0:50000"

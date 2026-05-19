@@ -1,0 +1,21 @@
+# Sample go-reticulum node B config (paired with node A via UDP forwarding)
+[reticulum]
+  share_instance = Yes
+  instance_name = node_b
+  shared_instance_type = tcp
+  shared_instance_port = 37432
+  instance_control_port = 37433
+  enable_transport = Yes
+  respond_to_probes = Yes
+
+[logging]
+  loglevel = 4
+
+[interfaces]
+  [[UDP Pair B]]
+    type = UDPInterface
+    enabled = yes
+    listen_ip = 127.0.0.1
+    listen_port = 50001
+    forward_ip = 127.0.0.1
+    forward_port = 50000

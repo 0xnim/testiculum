@@ -25,6 +25,7 @@ log_cli_level = "INFO"
 markers = [
     "impl(name): filter by node implementation (rsticulumd, rnsd, all)",
     "topology(name): filter by topology name",
+    "docker: tests that require Docker (goreticulum, docker-rnsd)",
 ]
 
 [dependency-groups]

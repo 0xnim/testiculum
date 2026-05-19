@@ -11,13 +11,20 @@ from typing import Literal
 
 @dataclass
 class NodeConfig:
-    """Configuration for a single node in the topology."""
+    """Configuration for a single node in the topology.
+
+    The ``impl`` field accepts any registered daemon type name
+    (e.g. ``"rsticulumd"``, ``"rnsd"``, ``"goreticulum"``,
+    ``"docker-rnsd"``). Third-party types are registered via
+    ``testiculum.plugin_registry.register()``.
+    """
     name: str
-    impl: Literal["rsticulumd", "rnsd"]
+    impl: str  # was: Literal["rsticulumd", "rnsd"]; now any registered type
     interface: str = "udp"
     bind: str = "127.0.0.1:0"
     api_port: int | None = None
     forward: str | None = None  # For rnsd: forward outbound UDP to this endpoint
+    config_path: str | None = None  # Override config dir for the daemon
 
 
 @dataclass
@@ -51,6 +58,7 @@ def parse_topology(data: dict) -> Topology:
             bind=node_data.get("bind", "127.0.0.1:0"),
             api_port=node_data.get("api_port"),
             forward=node_data.get("forward"),
+            config_path=node_data.get("config_path"),
         ))
 
     return topo

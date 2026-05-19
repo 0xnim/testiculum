@@ -1,0 +1,193 @@
+"""
+Binary daemon node — spawn any binary that speaks the Reticulum Test Control Protocol.
+
+Any daemon in any language that implements RTCP (13 opcodes over stdin/stdout JSON-line)
+can be tested against Python RNS with zero adapter code. Just pass --daemon-binary.
+
+Usage:
+    uv run pytest --daemon-binary=./my-daemon --daemon-args="--port 5000" tests/test_interop_rnsd_vs_binary.py -v
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+from testiculum.nodes.base import BaseNode
+from testiculum.nodes.daemon_node import DaemonNode
+from testiculum.transport import stdinout_transport
+
+logger = logging.getLogger(__name__)
+
+
+class BinaryNode(BaseNode):
+    """A generic daemon running any binary that speaks RTCP over stdin/stdout.
+
+    Spawns the binary as a subprocess, wraps it with DaemonNode.
+    Config dir is created automatically and passed as the first argument.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        binary: str,
+        args: list[str] | None = None,
+        udp_port: int = 0,
+    ):
+        super().__init__(name)
+        self._binary = binary
+        self._args = args or []
+        self._udp_port = udp_port
+        self._process: asyncio.subprocess.Process | None = None
+        self._daemon: DaemonNode | None = None
+        self._tmpdir: str | None = None
+        self._stderr_task: asyncio.Task | None = None
+
+    @property
+    def endpoint(self) -> str:
+        return f"127.0.0.1:{self._udp_port}"
+
+    @property
+    def dest_hash(self) -> str | None:
+        return self._daemon.dest_hash if self._daemon else None
+
+    async def start(self) -> None:
+        # Create temp config dir
+        self._tmpdir = tempfile.mkdtemp(prefix=f"binary-{self.name}-")
+
+        # Build command: binary [args] --config configdir
+        # (--config is used by most daemons; positional args vary by implementation)
+        cmd = [self._binary] + self._args + ["--config", self._tmpdir]
+
+        # Spawn subprocess
+        env = os.environ.copy()
+        self._process = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+
+        # Create DaemonNode over stdin/stdout transport
+        transport = stdinout_transport(self._process, name=self.name)
+        self._daemon = DaemonNode(name=self.name, transport=transport)
+
+        # Read ready message
+        ready = await self._daemon.transport.recv(timeout=30.0)
+        assert ready.get("op") == "ready", f"Expected 'ready', got: {ready}"
+        self._identity_hex = ready["hexhash"]
+        self._identity_hash = ready["hash_hex"]
+        self._pub_key = ready.get("identity_pub_key", "")
+
+        logger.info(
+            "binary [%s] ready: binary=%s identity=%s",
+            self.name, self._binary, self._identity_hex,
+        )
+
+        # Drain stderr
+        self._stderr_task = asyncio.create_task(self._drain_stderr())
+
+    async def _drain_stderr(self) -> None:
+        assert self._process and self._process.stderr
+        try:
+            while True:
+                line = await self._process.stderr.readline()
+                if not line:
+                    break
+                text = line.decode().strip()
+                if text:
+                    logger.debug("[binary:%s] %s", self.name, text)
+        except Exception:
+            pass
+
+    async def stop(self) -> None:
+        if self._daemon:
+            try:
+                await self._daemon.stop()
+            except Exception:
+                pass
+            self._daemon = None
+
+        if self._process:
+            try:
+                self._process.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(self._process.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                try:
+                    self._process.kill()
+                except ProcessLookupError:
+                    pass
+                await self._process.wait()
+            self._process = None
+
+        if self._tmpdir:
+            import shutil
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
+            self._tmpdir = None
+
+        logger.info("binary [%s] stopped", self.name)
+
+    # ── Operations delegated to DaemonNode ──
+
+    async def announce(self, app_name: str = "test") -> dict:
+        assert self._daemon, "Node not started"
+        return await self._daemon.announce(app_name)
+
+    async def seed_peer(self, peer: BaseNode) -> dict:
+        assert self._daemon, "Node not started"
+        return await self._daemon.seed_peer(peer)
+
+    async def peer_count(self) -> int:
+        assert self._daemon, "Node not started"
+        return await self._daemon.peer_count()
+
+    async def link_count(self) -> int:
+        if self._daemon is None:
+            return 0
+        return await self._daemon.link_count()
+
+    async def has_path(self, target_hex: str) -> bool:
+        assert self._daemon, "Node not started"
+        return await self._daemon.has_path(target_hex)
+
+    async def initiate_link(self, target_hex: str) -> dict:
+        assert self._daemon, "Node not started"
+        return await self._daemon.initiate_link(target_hex)
+
+    async def send_over_link(self, data_hex: str) -> dict:
+        assert self._daemon, "Node not started"
+        return await self._daemon.send_over_link(data_hex)
+
+    async def recv_poll(self) -> list[str]:
+        assert self._daemon, "Node not started"
+        return await self._daemon.recv_poll()
+
+
+# ── Plugin factory ──────────────────────────────────────────────────────
+
+
+def create_binary_node(name: str, config, **kwargs) -> BinaryNode:
+    """Factory for BinaryNode from a NodeConfig.
+
+    Registered as ``impl: binary`` when --daemon-binary is set.
+    Binary path and args come from testiculum._binary_config.
+    """
+    from testiculum import _binary_config
+
+    binary_path = kwargs.get("binary", _binary_config.PATH)
+    binary_args = kwargs.get("args", _binary_config.ARGS)
+    udp_port = int(config.bind.rsplit(":", 1)[1]) if config.bind and ":" in config.bind else 0
+    return BinaryNode(
+        name=name or config.name,
+        binary=binary_path,
+        args=binary_args,
+        udp_port=udp_port,
+    )

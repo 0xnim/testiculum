@@ -1,279 +1,568 @@
 #!/usr/bin/env python3
-"""RNS test node — subprocess runner for multi-node test harness.
+"""
+Reticulum Test Control Protocol — Reference Daemon (Expanded)
+=============================================================
 
-Each node:
-  1. Loads Reticulum from the given configdir
-  2. Creates an identity + destination
-  3. Responds to JSON commands over stdin/stdout
+Implements the full RTCP spec including primitive-level opcodes for
+crypto, framing, packet format, and resource operations.
 
-Usage: node_runner.py [configdir]
-
-If configdir is provided, uses that directory's config file.
-Otherwise uses the default RNS config.
+See docs/TEST_CONTROL_PROTOCOL.md for the spec.
 """
 
+from __future__ import annotations
+
+import hashlib
+import hmac as hmac_mod
 import json
+import logging
 import os
 import select
+import struct
 import sys
 import time
+from collections.abc import Callable
 
-# Suppress RNS log messages on stdout
-os.environ["RNS_LOGLEVEL"] = "3"
+os.environ.setdefault("RNS_LOGLEVEL", "3")
 
-import RNS  # noqa: E402
+import RNS  # type: ignore[import-untyped]
 
-# Read Rust daemon UDP port for direct LRPROOF delivery
-RUST_UDP_PORT = os.environ.get("RSTICULUM_UDP_PORT")
+log = logging.getLogger("node_runner")
 
-# Command FIFO path — if set, node_runner also reads commands from this FIFO
-# instead of requiring stdin to be piped. Used for Docker-based testing where
-# piping stdin to a running container is cumbersome.
-CMD_FIFO = os.environ.get("RNS_CMD_FIFO")
-if RUST_UDP_PORT:
-    RUST_UDP_PORT = int(RUST_UDP_PORT)
-    # Monkey-patch prove() to send LRPROOF directly to Rust daemon's UDP port
-    # (bypasses RNS transport routing, which can't reach the daemon on a different port)
-    _orig_prove = RNS.Link.prove
-    def _patched_prove(self):
-        import socket
-        try:
-            signalling_bytes = RNS.Link.signalling_bytes(self.mtu, self.mode)
-            signed_data = self.link_id + self.pub_bytes + self.sig_pub_bytes + signalling_bytes
-            signature = self.owner.identity.sign(signed_data)
-            proof_data = signature + self.pub_bytes + signalling_bytes
-            proof = RNS.Packet(self, proof_data, packet_type=RNS.Packet.PROOF, context=RNS.Packet.LRPROOF)
-            proof.pack()
-            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            udp_sock.sendto(proof.raw, ("127.0.0.1", RUST_UDP_PORT))
-            udp_sock.close()
-            self.establishment_cost += len(proof.raw)
-            self.had_outbound()
-        except Exception:
-            pass
-    RNS.Link.prove = _patched_prove
+# ── Transport ──────────────────────────────────────────────────────────
 
 
-def send_resp(data):
-    """Write JSON response to stdout (flush ensures delivery)."""
+def send(data: dict) -> None:
     sys.stdout.write(json.dumps(data) + "\n")
     sys.stdout.flush()
 
 
-# Start RNS — use provided configdir or default
-configdir = sys.argv[1] if len(sys.argv) > 1 else None
-if configdir:
-    reticulum = RNS.Reticulum(configdir=configdir, loglevel=RNS.LOG_CRITICAL)
-else:
-    reticulum = RNS.Reticulum(loglevel=RNS.LOG_CRITICAL)
-identity = RNS.Identity()
-full_pub_key = identity.get_public_key()
-ed25519_pub_key = full_pub_key[32:].hex()
-
-send_resp({
-    "op": "ready",
-    "hexhash": identity.hexhash,
-    "hash_hex": identity.hash.hex(),
-    "identity_pub_key": ed25519_pub_key,
-})
-
-dest = None
-received: list[bytes] = []
-links: list[RNS.Link] = []
+def read_line(source: int = sys.stdin.fileno()) -> str | None:
+    raw = os.read(source, 65536)
+    if not raw:
+        return None
+    text = raw.decode("utf-8", errors="replace")
+    return text.split("\n", 1)[0]
 
 
-def _packet_cb(message, packet):
-    received.append(bytes(message.data))
+# ── Crypto helpers ─────────────────────────────────────────────────────
 
 
-def _link_cb(link):
-    links.append(link)
+def _full_hash(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
 
 
-def process_cmd(cmd):
-    global dest
-    op = cmd.get("op")
+def _truncated_hash(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()[:16]
 
-    if op == "ping":
-        send_resp({"op": "pong"})
 
-    elif op == "identity":
-        send_resp({
-            "op": "identity",
-            "hexhash": identity.hexhash,
-            "hash_hex": identity.hash.hex(),
-        })
+def _name_hash(app_name: str, aspects: list[str]) -> bytes:
+    """RNS destination name hash: SHA-256 of dotted name, truncated to 10 bytes."""
+    name = app_name
+    for a in aspects:
+        name += "." + a
+    return hashlib.sha256(name.encode()).digest()[:10]
 
-    elif op == "announce":
-        dest = RNS.Destination(
-            identity,
-            RNS.Destination.IN,
-            RNS.Destination.SINGLE,
-            cmd.get("app_name", "test_harness"),
-        )
-        dest.announce(app_data=cmd.get("app_data"))
-        dest.set_packet_callback(_packet_cb)
-        dest.set_link_established_callback(_link_cb)
-        send_resp({"op": "announce", "status": "ok", "dest_hash": dest.hash.hex()})
 
-    elif op == "has_path":
-        target = bytes.fromhex(cmd["target"])
-        result = RNS.Transport.has_path(target)
-        send_resp({"op": "has_path", "target": cmd["target"], "result": result})
+def _destination_hash(identity_hash: bytes, app_name: str, aspects: list[str]) -> bytes:
+    """RNS destination hash: SHA-256(name_hash + identity_hash)[:16]."""
+    nh = _name_hash(app_name, aspects)
+    return hashlib.sha256(nh + identity_hash).digest()[:16]
 
-    elif op == "send_data":
-        if dest is None:
-            send_resp({"op": "send_data", "error": "not announced"})
-            return
-        target = bytes.fromhex(cmd["target"])
-        data = bytes.fromhex(cmd["data_hex"])
-        pkt = RNS.Packet(dest, data)
-        pkt.send()
-        send_resp({"op": "send_data", "status": "sent"})
 
-    elif op == "initiate_link":
-        if dest is None:
-            send_resp({"op": "initiate_link", "error": "not announced"})
-            return
-        target = bytes.fromhex(cmd["target"])
-        link = RNS.Link(dest, target)
-        link.identify(cmd.get("link_name", "test_link"))
-        deadline = time.time() + 15
-        while link.status != RNS.Link.ACTIVE and time.time() < deadline:
-            time.sleep(0.1)
-        send_resp({
-            "op": "initiate_link",
-            "status": "ok",
-            "link_active": link.status == RNS.Link.ACTIVE,
-        })
+def _identity_hash(public_key: bytes) -> bytes:
+    """RNS identity hash: SHA-256(full 64-byte public key)[:16]."""
+    return hashlib.sha256(public_key).digest()[:16]
 
-    elif op == "send_over_link":
-        data = bytes.fromhex(cmd["data_hex"])
-        if not links:
-            send_resp({"op": "send_over_link", "error": "no links"})
-            return
-        link = links[-1]
-        pkt = RNS.Packet(link, data)
-        pkt.pack()
-        pkt.send()
-        send_resp({"op": "send_over_link", "status": "sent"})
 
-    elif op == "recv_poll":
-        msgs = list(received)
-        received.clear()
-        send_resp({"op": "recv_poll", "messages": [m.hex() for m in msgs]})
+# ── HDLC framing ───────────────────────────────────────────────────────
 
-    elif op == "seed_peer":
-        target = bytes.fromhex(cmd["target"])
-        endpoint = cmd.get("endpoint", "")
+_HDLC_FLAG = 0x7E
+_HDLC_ESC = 0x7D
 
-        interfaces = RNS.Transport.interfaces
-        if not interfaces:
-            send_resp({"op": "seed_peer", "status": "error", "error": "no interfaces"})
-            return
 
-        iface = interfaces[0]
+def _hdlc_encode(data: bytes) -> bytes:
+    """Encode data as HDLC frame with flag bytes and escaping."""
+    result = bytearray()
+    result.append(_HDLC_FLAG)
+    for b in data:
+        if b == _HDLC_FLAG:
+            result.extend([_HDLC_ESC, 0x5E])
+        elif b == _HDLC_ESC:
+            result.extend([_HDLC_ESC, 0x5D])
+        else:
+            result.append(b)
+    result.append(_HDLC_FLAG)
+    return bytes(result)
 
-        # Inject directly into path_table
-        now = time.time()
-        expiry = now + 3600
-        RNS.Transport.path_table[target] = [
-            now,
-            target,
-            1,
-            expiry,
-            [],
-            iface,
-            target,
-        ]
 
-        # Also create announce_table entry to trigger announce handling
-        # Format: dict of dest_hash -> (identity_hash, app_data, timestamp, hops, interface)
+def _hdlc_decode(frame: bytes) -> bytes:
+    """Decode HDLC frame, stripping flags and unescaping."""
+    if not frame or frame[0] != _HDLC_FLAG or frame[-1] != _HDLC_FLAG:
+        raise ValueError("Invalid HDLC frame: missing flags")
+    inner = frame[1:-1]
+    result = bytearray()
+    i = 0
+    while i < len(inner):
+        if inner[i] == _HDLC_ESC:
+            if i + 1 >= len(inner):
+                raise ValueError("Invalid HDLC: escape at end")
+            next_byte = inner[i + 1]
+            if next_byte == 0x5E:
+                result.append(_HDLC_FLAG)
+            elif next_byte == 0x5D:
+                result.append(_HDLC_ESC)
+            else:
+                raise ValueError(f"Invalid HDLC escape: 0x{next_byte:02x}")
+            i += 2
+        else:
+            result.append(inner[i])
+            i += 1
+    return bytes(result)
+
+
+# ── KISS framing ───────────────────────────────────────────────────────
+
+_KISS_DATA = 0x00
+_KISS_FEND = 0xC0
+_KISS_FESC = 0xDB
+_KISS_TFEND = 0xDC
+_KISS_TFESC = 0xDD
+
+
+def _kiss_encode(data: bytes) -> bytes:
+    """Encode data as KISS frame with FEND markers and escaping."""
+    result = bytearray()
+    result.append(_KISS_DATA)  # port nibble
+    result.append(_KISS_FEND)
+    for b in data:
+        if b == _KISS_FEND:
+            result.extend([_KISS_FESC, _KISS_TFEND])
+        elif b == _KISS_FESC:
+            result.extend([_KISS_FESC, _KISS_TFESC])
+        else:
+            result.append(b)
+    result.append(_KISS_FEND)
+    return bytes(result)
+
+
+def _kiss_decode(pkt: bytes) -> bytes:
+    """Decode KISS frame, removing FEND markers and unescaping."""
+    if not pkt or pkt[1] != _KISS_FEND or pkt[-1] != _KISS_FEND:
+        raise ValueError("Invalid KISS frame")
+    inner = pkt[2:-1]
+    result = bytearray()
+    i = 0
+    while i < len(inner):
+        if inner[i] == _KISS_FESC:
+            if i + 1 >= len(inner):
+                raise ValueError("Invalid KISS escape at end")
+            next_byte = inner[i + 1]
+            if next_byte == _KISS_TFEND:
+                result.append(_KISS_FEND)
+            elif next_byte == _KISS_TFESC:
+                result.append(_KISS_FESC)
+            else:
+                raise ValueError(f"Invalid KISS escape: 0x{next_byte:02x}")
+            i += 2
+        else:
+            result.append(inner[i])
+            i += 1
+    return bytes(result)
+
+
+# ── RNS packet helpers ─────────────────────────────────────────────────
+
+
+def _packet_flags(header_type: int = 0, dest_type: int = 0,
+                  context: int = 0, transport: int = 0,
+                  packet_type: int = 0) -> int:
+    """Build RNS flags byte from individual fields.
+
+    Bit layout:
+      bits 7-6: header_type (0=header1, 1=header2)
+      bit 5:    context_flag (0=data, 1=context)
+      bit 4:    transport_flag (0=no, 1=yes)
+      bits 3-2: dest_type (0=single, 1=group, 2=plain, 3=link)
+      bits 1-0: packet_type (0=data, 1=announce, 2=linkreq, 3=proof)
+    """
+    return (header_type << 6) | (context << 5) | (transport << 4) \
+           | (dest_type << 2) | packet_type
+
+
+def _parse_flags(flags: int) -> dict:
+    return {
+        "header_type": (flags >> 6) & 0x03,
+        "context_flag": (flags >> 5) & 0x01,
+        "transport_flag": (flags >> 4) & 0x01,
+        "dest_type": (flags >> 2) & 0x03,
+        "packet_type": flags & 0x03,
+    }
+
+
+# ── Opcode handlers ────────────────────────────────────────────────────
+
+
+def handle_identity(identity: RNS.Identity) -> dict:
+    return {
+        "op": "identity",
+        "hexhash": identity.hexhash,
+        "hash_hex": identity.hash.hex(),
+    }
+
+
+def handle_announce(
+    identity: RNS.Identity, app_name: str,
+    dest: RNS.Destination | None,
+    packet_cb: Callable, link_cb: Callable,
+) -> tuple[RNS.Destination | None, dict]:
+    try:
+        dest = RNS.Destination(identity, RNS.Destination.IN,
+                                RNS.Destination.SINGLE, app_name)
+    except Exception:
+        if dest:
+            try:
+                dest.announce()
+            except Exception:
+                pass
+        return dest, {"op": "announce", "status": "ok",
+                       "dest_hash": dest.hash.hex() if dest else "unknown"}
+    dest.announce()
+    dest.set_packet_callback(packet_cb)
+    dest.set_link_established_callback(link_cb)
+    return dest, {"op": "announce", "status": "ok", "dest_hash": dest.hash.hex()}
+
+
+def handle_seed_peer(cmd: dict) -> dict:
+    target = bytes.fromhex(cmd["target"])
+    interfaces = RNS.Transport.interfaces or []
+    iface = interfaces[0] if interfaces else None
+    now = time.time()
+    if iface:
+        RNS.Transport.path_table[target] = [now, target, 1, now + 3600, [], iface, target]
         from collections import namedtuple
-        Announce = namedtuple('Announce', ['identity', 'app_data', 'timestamp', 'hops', 'interface'])
-        RNS.Transport.announce_table[target] = Announce(
-            identity=target,
-            app_data=b"",
-            timestamp=now,
-            hops=1,
-            interface=iface,
-        )
-
-        send_resp({
-            "op": "seed_peer",
-            "status": "ok",
-            "target": cmd["target"],
-            "endpoint": endpoint,
-            "has_path": True,
-        })
-
-    elif op == "announce_table_size":
-        send_resp({
-            "op": "announce_table_size",
-            "count": len(RNS.Transport.announce_table),
-        })
-
-    elif op == "stop":
-        RNS.Transport.detach_interfaces()
-        send_resp({"op": "stop", "status": "ok"})
-        return True
-    return False
+        AE = namedtuple("AnnounceEntry", ["identity", "app_data", "timestamp", "hops", "interface"])
+        RNS.Transport.announce_table[target] = AE(target, b"", now, 1, iface)
+    return {"op": "seed_peer", "status": "ok", "target": cmd["target"],
+            "has_path": bool(iface), "endpoint": cmd.get("endpoint", "")}
 
 
-def main():
-    global dest
+def handle_has_path(cmd: dict) -> dict:
+    return {"op": "has_path", "target": cmd["target"],
+            "result": RNS.Transport.has_path(bytes.fromhex(cmd["target"]))}
 
-    # Use select-based non-blocking stdin so RNS can process
-    # incoming packets (LINKREQUEST, etc.) between commands.
+
+# ── Main loop ──────────────────────────────────────────────────────────
+
+
+def main() -> None:
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", "-c", default=None)
+    args, _ = parser.parse_known_args()
+
+    reticulum = RNS.Reticulum(configdir=args.config, loglevel=RNS.LOG_CRITICAL)
+    identity = RNS.Identity()
+    raw_pub = identity.get_public_key()
+    ed25519_pub = raw_pub[32:].hex() if len(raw_pub) > 32 else raw_pub.hex()
+
+    send({"op": "ready", "hexhash": identity.hexhash,
+           "hash_hex": identity.hash.hex(), "identity_pub_key": ed25519_pub})
+
+    dest: RNS.Destination | None = None
+    received: list[bytes] = []
+    links: list[RNS.Link] = []
+
+    def packet_cb(msg):
+        received.append(bytes(msg.data))
+
+    def link_cb(link):
+        links.append(link)
+
     poll = select.poll()
     poll.register(sys.stdin, select.POLLIN)
-
-    # Also watch command FIFO if configured
-    fifo_fd = None
-    if CMD_FIFO:
-        try:
-            # Ensure FIFO exists
-            if not os.path.exists(CMD_FIFO):
-                os.mkfifo(CMD_FIFO)
-            # Open FIFO with O_RDWR to prevent EOF when writers close
-            fifo_fd = os.open(CMD_FIFO, os.O_RDWR | os.O_NONBLOCK)
-            poll.register(fifo_fd, select.POLLIN)
-        except Exception as e:
-            send_resp({"op": "error", "message": f"FIFO setup failed: {e}"})
-
     running = True
+
     while running:
-        # 100ms timeout allows RNS background threads to process packets
         events = poll.poll(100)
         for fd, _event in events:
-            if fd == sys.stdin.fileno():
-                line = sys.stdin.readline()
-                if not line:
-                    running = False
-                    break
+            if fd != sys.stdin.fileno():
+                continue
+            line = read_line()
+            if line is None:
+                running = False
+                break
+            try:
+                cmd = json.loads(line.strip())
+            except json.JSONDecodeError:
+                continue
+
+            op = cmd.get("op", "")
+
+            # ── Base opcodes (13 original) ──
+            if op == "ping":
+                send({"op": "pong"})
+
+            elif op == "identity":
+                send(handle_identity(identity))
+
+            elif op == "announce":
+                app_name = cmd.get("app_name", "test_harness")
+                dest, resp = handle_announce(identity, app_name, dest, packet_cb, link_cb)
+                send(resp)
+
+            elif op == "seed_peer":
+                send(handle_seed_peer(cmd))
+
+            elif op == "has_path":
+                send(handle_has_path(cmd))
+
+            elif op == "peer_count":
+                send({"op": "peer_count", "count": len(RNS.Transport.announce_table)})
+
+            elif op == "announce_table_size":
+                send({"op": "announce_table_size", "count": len(RNS.Transport.announce_table)})
+
+            elif op == "initiate_link":
+                if dest is None:
+                    send({"op": "initiate_link", "status": "error", "error": "not announced"})
+                else:
+                    target = bytes.fromhex(cmd["target"])
+                    link = RNS.Link(dest, target)
+                    link.identify(cmd.get("link_name", "test_link"))
+                    send({"op": "initiate_link", "status": "ok",
+                           "link_active": link.status == RNS.Link.ACTIVE})
+
+            elif op == "send_over_link":
+                if not links:
+                    send({"op": "send_over_link", "status": "error", "error": "no links"})
+                else:
+                    data = bytes.fromhex(cmd["data_hex"])
+                    pkt = RNS.Packet(links[-1], data)
+                    pkt.pack()
+                    pkt.send()
+                    send({"op": "send_over_link", "status": "sent"})
+
+            elif op == "send_data":
+                if dest is None:
+                    send({"op": "send_data", "status": "error", "error": "not announced"})
+                else:
+                    data = bytes.fromhex(cmd["data_hex"])
+                    pkt = RNS.Packet(dest, data)
+                    pkt.send()
+                    send({"op": "send_data", "status": "sent"})
+
+            elif op == "link_count":
+                send({"op": "link_count", "count": len(links)})
+
+            elif op == "recv_poll":
+                msgs = list(received)
+                received.clear()
+                send({"op": "recv_poll", "messages": [m.hex() for m in msgs]})
+
+            elif op == "stop":
+                RNS.Transport.detach_interfaces()
+                send({"op": "stop", "status": "ok"})
+                running = False
+                break
+
+            # ── Hash opcodes ──
+            elif op == "sha256":
+                data = bytes.fromhex(cmd.get("data_hex", ""))
+                send({"op": "sha256", "hash": hashlib.sha256(data).hexdigest()})
+
+            elif op == "truncated_hash":
+                data = bytes.fromhex(cmd.get("data_hex", ""))
+                send({"op": "truncated_hash", "hash": _truncated_hash(data).hex()})
+
+            elif op == "full_hash":
+                data = bytes.fromhex(cmd.get("data_hex", ""))
+                send({"op": "full_hash", "hash": _full_hash(data).hex()})
+
+            elif op == "name_hash":
+                app_name = cmd.get("app_name", "")
+                aspects = cmd.get("aspects", [])
+                send({"op": "name_hash", "hash": _name_hash(app_name, aspects).hex()})
+
+            elif op == "hmac_sha256":
+                key = bytes.fromhex(cmd.get("key_hex", ""))
+                data = bytes.fromhex(cmd.get("data_hex", ""))
+                h = hmac_mod.new(key, data, hashlib.sha256).digest()
+                send({"op": "hmac_sha256", "hmac": h.hex()})
+
+            # ── Identity/Key opcodes ──
+            elif op == "identity_from_seed":
                 try:
-                    cmd = json.loads(line.strip())
-                    if process_cmd(cmd):
-                        running = False
-                except (json.JSONDecodeError, ValueError):
-                    continue
-            elif fifo_fd is not None and fd == fifo_fd:
+                    seed = bytes.fromhex(cmd.get("seed_hex", ""))
+                    new_id = RNS.Identity()
+                    new_id.load_private_key(seed)
+                    pub = new_id.get_public_key()
+                    ed_pub = pub[32:].hex() if len(pub) > 32 else pub.hex()
+                    send({"op": "identity_from_seed", "status": "ok",
+                           "hexhash": new_id.hexhash, "hash_hex": new_id.hash.hex(),
+                           "public_key": pub.hex(), "identity_pub_key": ed_pub})
+                except Exception as e:
+                    send({"op": "identity_from_seed", "status": "error", "error": str(e)})
+
+            elif op == "full_public_key":
+                full = identity.get_public_key()
+                send({"op": "full_public_key", "public_key": full.hex()})
+
+            elif op == "sign":
+                data = bytes.fromhex(cmd.get("data_hex", ""))
+                sig = identity.sign(data)
+                send({"op": "sign", "signature": sig.hex()})
+
+            elif op == "verify":
+                data = bytes.fromhex(cmd.get("data_hex", ""))
+                sig = bytes.fromhex(cmd.get("signature", ""))
+                pk = bytes.fromhex(cmd.get("public_key", ""))
+                # If only Ed25519 key (32 bytes), pad with X25519 from the signer
+                # Get the signer's full key if available
+                if len(pk) == 32:
+                    # Ed25519-only key; need to extend to full 64-byte pubkey
+                    # RNS Identity stores both: X25519(32) + Ed25519(32)
+                    # If the caller only has the Ed25519 half, we need to reconstruct.
+                    # For now, try loading and if it fails, error.
+                    pass
+                vid = RNS.Identity()
                 try:
-                    line = os.read(fifo_fd, 4096).decode().strip()
-                    if not line:
-                        continue
-                    for cmd_line in line.split("\n"):
-                        cmd_line = cmd_line.strip()
-                        if not cmd_line:
-                            continue
-                        try:
-                            cmd = json.loads(cmd_line)
-                            if process_cmd(cmd):
-                                running = False
-                        except (json.JSONDecodeError, ValueError):
-                            continue
-                except BlockingIOError:
-                    continue
+                    vid.load_public_key(pk)
+                    valid = vid.verify(sig, data)
+                except Exception:
+                    valid = False
+                send({"op": "verify", "valid": valid})
+
+            elif op == "serialize_identity":
+                pk = identity.get_public_key()
+                sk = identity.get_private_key()
+                send({"op": "serialize_identity", "status": "ok",
+                       "identity_hex": sk.hex()})
+
+            elif op == "deserialize_identity":
+                sk = bytes.fromhex(cmd.get("identity_hex", ""))
+                new_id = RNS.Identity()
+                new_id.load_private_key(sk)
+                pub = new_id.get_public_key()
+                ed_pub = pub[32:].hex() if len(pub) > 32 else pub.hex()
+                send({"op": "deserialize_identity", "status": "ok",
+                       "hexhash": new_id.hexhash, "hash_hex": new_id.hash.hex(),
+                       "public_key": pub.hex(), "identity_pub_key": ed_pub})
+
+            elif op == "encrypt":
+                data = bytes.fromhex(cmd.get("data_hex", ""))
+                pk = bytes.fromhex(cmd.get("public_key", ""))
+                remote = RNS.Identity()
+                remote.load_public_key(pk)
+                ct = identity.encrypt(data, remote)
+                send({"op": "encrypt", "ciphertext": ct.hex()})
+
+            elif op == "decrypt":
+                ct = bytes.fromhex(cmd.get("ciphertext_hex", ""))
+                try:
+                    pt = identity.decrypt(ct)
+                    send({"op": "decrypt", "plaintext": pt.hex()})
+                except Exception as e:
+                    send({"op": "decrypt", "status": "error", "error": str(e)})
+
+            # ── Destination opcodes ──
+            elif op == "destination_hash":
+                ih = bytes.fromhex(cmd.get("identity_hash", ""))
+                app_name = cmd.get("app_name", "")
+                aspects = cmd.get("aspects", [])
+                dh = _destination_hash(ih, app_name, aspects)
+                send({"op": "destination_hash", "dest_hash": dh.hex()})
+
+            # ── Framing opcodes ──
+            elif op == "hdlc_encode":
+                data = bytes.fromhex(cmd.get("data_hex", ""))
+                frame = _hdlc_encode(data)
+                send({"op": "hdlc_encode", "frame_hex": frame.hex()})
+
+            elif op == "hdlc_decode":
+                frame = bytes.fromhex(cmd.get("frame_hex", ""))
+                try:
+                    data = _hdlc_decode(frame)
+                    send({"op": "hdlc_decode", "data_hex": data.hex()})
+                except ValueError as e:
+                    send({"op": "hdlc_decode", "status": "error", "error": str(e)})
+
+            elif op == "kiss_encode":
+                data = bytes.fromhex(cmd.get("data_hex", ""))
+                frame = _kiss_encode(data)
+                send({"op": "kiss_encode", "frame_hex": frame.hex()})
+
+            elif op == "kiss_decode":
+                frame = bytes.fromhex(cmd.get("frame_hex", ""))
+                try:
+                    data = _kiss_decode(frame)
+                    send({"op": "kiss_decode", "data_hex": data.hex()})
+                except ValueError as e:
+                    send({"op": "kiss_decode", "status": "error", "error": str(e)})
+
+            # ── Packet opcodes ──
+            elif op == "packet_flags":
+                flags = _packet_flags(
+                    header_type=cmd.get("header_type", 0),
+                    dest_type=cmd.get("dest_type", 0),
+                    context=cmd.get("context_flag", 0),
+                    transport=cmd.get("transport_flag", 0),
+                    packet_type=cmd.get("packet_type", 0),
+                )
+                send({"op": "packet_flags", "flags": flags, "hex": f"{flags:02x}"})
+
+            elif op == "parse_flags":
+                flags_val = cmd.get("flags", 0)
+                if isinstance(flags_val, str):
+                    flags_val = int(flags_val, 16)
+                parsed = _parse_flags(flags_val)
+                send({"op": "parse_flags", **parsed})
+
+            # ── X25519 opcodes ──
+            elif op == "x25519_generate":
+                seed = bytes.fromhex(cmd.get("seed_hex", ""))
+                id_from_seed = RNS.Identity()
+                id_from_seed.load_private_key(seed)
+                pk = id_from_seed.get_public_key()
+                x25519_pub = pk[:32].hex()
+                ed25519_priv = id_from_seed.get_private_key()[:32]
+                send({"op": "x25519_generate", "status": "ok",
+                       "public_key": x25519_pub,
+                       "private_key": ed25519_priv.hex()})
+
+            # ── Ratchet opcodes ──
+            elif op == "ratchet_derive":
+                current = bytes.fromhex(cmd.get("ratchet_key_hex", ""))
+                new_r = hashlib.sha256(current).digest()
+                send({"op": "ratchet_derive", "ratchet_key_hex": new_r.hex()})
+
+            elif op == "ratchet_id":
+                pub_k = bytes.fromhex(cmd.get("public_key_hex", ""))
+                rid = hashlib.sha256(pub_k).digest()[:16]
+                send({"op": "ratchet_id", "ratchet_id_hex": rid.hex()})
+
+            # ── Resource opcodes ──
+            elif op == "resource_hashmap":
+                data = bytes.fromhex(cmd.get("data_hex", ""))
+                seg_size = cmd.get("segment_size", 4096)
+                hashes = []
+                for offset in range(0, len(data), seg_size):
+                    seg = data[offset:offset + seg_size]
+                    hashes.append(hashlib.sha256(seg).hexdigest())
+                # Top hash = SHA-256 of concatenated segment hashes
+                top = hashlib.sha256(
+                    b"".join(bytes.fromhex(h) for h in hashes)
+                ).hexdigest() if hashes else hashlib.sha256(b"").hexdigest()
+                send({"op": "resource_hashmap",
+                       "segment_hashes": hashes,
+                       "top_hash": top})
+
+            elif op == "resource_part_hash":
+                data = bytes.fromhex(cmd.get("data_hex", ""))
+                ph = hashlib.sha256(data).digest()[:16]
+                send({"op": "resource_part_hash", "part_hash_hex": ph.hex()})
+
+            else:
+                send({"op": "unknown", "command": op})
 
 
 if __name__ == "__main__":

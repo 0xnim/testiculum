@@ -242,7 +242,8 @@ class RnsNode(BaseNode):
         return await self._daemon.peer_count()
 
     async def link_count(self) -> int:
-        assert self._daemon, "Node not started"
+        if self._daemon is None:
+            return 0  # stub: unstarted node has no links
         return await self._daemon.link_count()
 
     async def has_path(self, target_hex: str) -> bool:

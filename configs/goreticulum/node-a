@@ -1,0 +1,29 @@
+# Sample go-reticulum node configuration for testiculum
+#
+# go-reticulum uses TOML-like INI format in a single file named "config"
+# (not a directory with config.rns like Python RNS).
+#
+# This config sets up a UDP pair between two go-reticulum nodes.
+# Save to: go-test-a/config and go-test-b/config respectively.
+
+# --- NODE A config (go-test-a/config) ---
+[reticulum]
+  share_instance = Yes
+  instance_name = node_a
+  shared_instance_type = tcp
+  shared_instance_port = 37430
+  instance_control_port = 37431
+  enable_transport = Yes
+  respond_to_probes = Yes
+
+[logging]
+  loglevel = 4
+
+[interfaces]
+  [[UDP Pair A]]
+    type = UDPInterface
+    enabled = yes
+    listen_ip = 127.0.0.1
+    listen_port = 50000
+    forward_ip = 127.0.0.1
+    forward_port = 50001
