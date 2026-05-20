@@ -1503,3 +1503,248 @@ def _local_hkdf_expand(prk: bytes, info: bytes, length: int) -> bytes:
         t = hmac.new(prk, t + info + bytes([i]), hashlib.sha256).digest()
         result.extend(t)
     return bytes(result[:length])
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 13. GOLDEN VECTORS — cross-daemon packet format verification
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestGoldenVectors:
+    """Cross-daemon packet golden vectors.
+
+    Sends identical packet_pack commands to both alpha (Python ref) and
+    beta (DUT), then asserts their raw bytes match exactly.
+    """
+
+    # Helper: send packet_pack to a specific daemon's transport
+    async def _pack_on(self, daemon, fields: dict) -> str:
+        resp = await daemon.send_recv({"op": "packet_pack", **fields})
+        if resp.get("op") == "unknown":
+            pytest.skip("packet_pack not supported on daemon")
+        return resp.get("packet_hex", "")
+
+    # ── Test vectors ────────────────────────────────────────────────────
+
+    @pytest.mark.asyncio
+    async def test_golden_header1_empty_payload(self, rnsd_vs_binary):
+        """HEADER_1 data packet with empty payload — bytes match."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            r = h["alpha"]._daemon.transport
+            f = {
+                "header_type": 0, "dest_type": 0,
+                "context_flag": 0, "transport_flag": 0,
+                "packet_type": 0,
+                "destination_hash": "00000000000000000000000000000000",
+                "payload": "",
+            }
+            golden = await self._pack_on(r, f)
+            dut = await self._pack_on(_dut(h)._daemon.transport, f)
+            assert golden == dut, (
+                f"HEADER_1 empty payload mismatch\n"
+                f"  golden: {golden}\n"
+                f"  dut:    {dut}"
+            )
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_golden_header1_with_data(self, rnsd_vs_binary):
+        """HEADER_1 data packet with 'hello' payload."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            r = h["alpha"]._daemon.transport
+            f = {
+                "header_type": 0, "dest_type": 0,
+                "context_flag": 0, "transport_flag": 0,
+                "packet_type": 0,
+                "destination_hash": "deadbeefdeadbeefdeadbeefdeadbeef",
+                "payload": "68656c6c6f",
+            }
+            golden = await self._pack_on(r, f)
+            dut = await self._pack_on(_dut(h)._daemon.transport, f)
+            assert golden == dut, (
+                f"HEADER_1 with data mismatch\n"
+                f"  golden: {golden}\n"
+                f"  dut:    {dut}"
+            )
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_golden_header1_announce(self, rnsd_vs_binary):
+        """HEADER_1 announce packet (packet_type=1)."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            r = h["alpha"]._daemon.transport
+            f = {
+                "header_type": 0, "dest_type": 0,
+                "context_flag": 0, "transport_flag": 0,
+                "packet_type": 1,
+                "destination_hash": "aaaabbbbccccddddaaaabbbbccccdddd",
+                "payload": "01020304",
+            }
+            golden = await self._pack_on(r, f)
+            dut = await self._pack_on(_dut(h)._daemon.transport, f)
+            assert golden == dut, (
+                f"HEADER_1 announce mismatch\n"
+                f"  golden: {golden}\n"
+                f"  dut:    {dut}"
+            )
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_golden_header2_transport(self, rnsd_vs_binary):
+        """HEADER_2 with transport_id — bytes match."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            r = h["alpha"]._daemon.transport
+            f = {
+                "header_type": 1, "dest_type": 3,
+                "context_flag": 0, "transport_flag": 1,
+                "packet_type": 2,
+                "destination_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "transport_id": "11111111111111111111111111111111",
+                "payload": "7061796c6f6164",
+            }
+            golden = await self._pack_on(r, f)
+            dut = await self._pack_on(_dut(h)._daemon.transport, f)
+            assert golden == dut, (
+                f"HEADER_2 transport mismatch\n"
+                f"  golden: {golden}\n"
+                f"  dut:    {dut}"
+            )
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_golden_header1_linkreq(self, rnsd_vs_binary):
+        """HEADER_1 link request (dest_type=3, packet_type=2)."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            r = h["alpha"]._daemon.transport
+            f = {
+                "header_type": 0, "dest_type": 3,
+                "context_flag": 0, "transport_flag": 0,
+                "packet_type": 2,
+                "destination_hash": "cccccccccccccccccccccccccccccccc",
+                "payload": "00" * 16,
+            }
+            golden = await self._pack_on(r, f)
+            dut = await self._pack_on(_dut(h)._daemon.transport, f)
+            assert golden == dut, (
+                f"HEADER_1 linkreq mismatch\n"
+                f"  golden: {golden}\n"
+                f"  dut:    {dut}"
+            )
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_golden_large_payload(self, rnsd_vs_binary):
+        """HEADER_1 with 512-byte payload — bytes match."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            r = h["alpha"]._daemon.transport
+            payload = "".join(f"{i:02x}" for i in range(512))
+            f = {
+                "header_type": 0, "dest_type": 0,
+                "context_flag": 0, "transport_flag": 0,
+                "packet_type": 0,
+                "destination_hash": "deadbeefdeadbeefdeadbeefdeadbeef",
+                "payload": payload,
+            }
+            golden = await self._pack_on(r, f)
+            dut = await self._pack_on(_dut(h)._daemon.transport, f)
+            assert golden == dut, (
+                f"Large payload mismatch (len={len(payload)//2} bytes)\n"
+                f"  golden: {golden}\n"
+                f"  dut:    {dut}"
+            )
+        finally:
+            await h.stop_all()
+
+    # ── Unpack tests: roundtrip golden ──────────────────────────────────
+
+    @pytest.mark.asyncio
+    async def test_golden_unpack_matches_pack(self, rnsd_vs_binary):
+        """pack on golden → unpack on DUT → same fields."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            r = h["alpha"]._daemon.transport
+            f = {
+                "header_type": 0, "dest_type": 0,
+                "context_flag": 0, "transport_flag": 0,
+                "packet_type": 0,
+                "destination_hash": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+                "payload": "0123456789abcdef",
+            }
+            # Pack on golden (Python ref)
+            pack_resp = await r.send_recv({"op": "packet_pack", **f})
+            if pack_resp.get("op") == "unknown":
+                pytest.skip("packet_pack not supported")
+            packet_hex = pack_resp.get("packet_hex", "")
+            assert packet_hex, "golden packet empty"
+
+            # Unpack on DUT
+            un_resp = await _dut_cmd(h, {
+                "op": "packet_unpack", "packet_hex": packet_hex,
+            })
+            if un_resp.get("op") == "unknown":
+                pytest.skip("packet_unpack not supported")
+            assert un_resp.get("status") == "ok", f"unpack failed: {un_resp}"
+            assert un_resp.get("payload") == f["payload"]
+            assert un_resp.get("destination_hash") == f["destination_hash"]
+            assert un_resp.get("header_type") == f["header_type"]
+            assert un_resp.get("packet_type") == f["packet_type"]
+            assert un_resp.get("hash_valid") is True
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_golden_unpack_multiple_vectors(self, rnsd_vs_binary):
+        """Multiple golden packets roundtrip through DUT unpack."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            r = h["alpha"]._daemon.transport
+            vectors = [
+                {"header_type": 0, "dest_type": 1, "context_flag": 0,
+                 "transport_flag": 0, "packet_type": 1,
+                 "destination_hash": "da" * 16, "payload": "00"},
+                {"header_type": 1, "dest_type": 3, "context_flag": 1,
+                 "transport_flag": 1, "packet_type": 0,
+                 "destination_hash": "bb" * 16,
+                 "transport_id": "cc" * 16,
+                 "payload": "ff" * 32},
+                {"header_type": 0, "dest_type": 0, "context_flag": 0,
+                 "transport_flag": 0, "packet_type": 3,
+                 "destination_hash": "ee" * 16, "payload": ""},
+            ]
+            for i, v in enumerate(vectors):
+                pack_resp = await r.send_recv({"op": "packet_pack", **v})
+                if pack_resp.get("op") == "unknown":
+                    pytest.skip("packet_pack not supported")
+                packet_hex = pack_resp.get("packet_hex", "")
+                assert packet_hex, f"vector {i}: empty packet"
+
+                un_resp = await _dut_cmd(h, {
+                    "op": "packet_unpack", "packet_hex": packet_hex,
+                })
+                if un_resp.get("op") == "unknown":
+                    pytest.skip("packet_unpack not supported")
+                assert un_resp.get("status") == "ok", \
+                    f"vector {i} unpack failed: {un_resp}"
+                assert un_resp.get("hash_valid") is True, \
+                    f"vector {i}: hash invalid"
+        finally:
+            await h.stop_all()
