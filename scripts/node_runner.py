@@ -582,7 +582,7 @@ def main() -> None:
                 pk = bytes.fromhex(cmd.get("public_key", ""))
                 remote = RNS.Identity()
                 remote.load_public_key(pk)
-                ct = identity.encrypt(data, remote)
+                ct = remote.encrypt(data)
                 send({"op": "encrypt", "ciphertext": ct.hex()})
 
             elif op == "decrypt":

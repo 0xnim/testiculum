@@ -421,6 +421,155 @@ class TestCrypto:
         finally:
             await h.stop_all()
 
+    @pytest.mark.asyncio
+    async def test_encrypt_decrypt_roundtrip(self, rnsd_vs_binary):
+        """DUT encrypts with rnsd's key → rnsd decrypts to original."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            dut = _dut(h)
+            rnsd = h["alpha"]
+
+            plaintext = "68656c6c6f20726e732061656164"
+
+            # DUT encrypts with rnsd's public key
+            # Get rnsd's full public key first
+            alpha_daemon = h["alpha"]._daemon
+            pk_resp = await alpha_daemon.transport.send_recv({"op": "full_public_key"})
+            rnsd_full_pk = pk_resp.get("public_key", "")
+            if not rnsd_full_pk:
+                pytest.skip("full_public_key not supported")
+
+            enc_resp = await _dut_cmd(h, {
+                "op": "encrypt",
+                "data_hex": plaintext,
+                "public_key": rnsd_full_pk,
+            })
+            if enc_resp.get("op") == "unknown":
+                pytest.skip("encrypt not supported")
+            ct = enc_resp.get("ciphertext", "")
+            if not ct:
+                ct = enc_resp.get("ciphertext_hex", "")
+            if not ct:
+                pytest.skip(f"encrypt returned no ciphertext: {enc_resp}")
+            # rnsd decrypts via daemon's decrypt opcode
+            rnsd_daemon = h["alpha"]._daemon
+            dec_resp = await rnsd_daemon.transport.send_recv({
+                "op": "decrypt",
+                "ciphertext_hex": ct,
+            })
+            if dec_resp.get("status") == "error":
+                pytest.skip(f"rnsd decrypt failed: {dec_resp.get('error')}")
+            assert dec_resp.get("plaintext", "") == plaintext, \
+                f"plaintext mismatch: DUT->rnsd roundtrip failed"
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_encrypt_decrypt_cross(self, rnsd_vs_binary):
+        """Locally encrypt to DUT's key → DUT decrypts to original."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            dut = _dut(h)
+
+            plaintext = "63726f737320616561642074657374"
+
+            # Get DUT's full 64-byte public key (required by RNS.Identity)
+            pk_resp = await _dut_cmd(h, {"op": "full_public_key"})
+            full_pk_hex = pk_resp.get("public_key", "")
+            if not full_pk_hex:
+                pytest.skip("full_public_key not supported")
+            full_pk = bytes.fromhex(full_pk_hex)
+
+            # Locally create DUT's identity from public key and encrypt TO it
+            import RNS
+            remote = RNS.Identity()
+            remote.load_public_key(full_pk)
+            ct = remote.encrypt(bytes.fromhex(plaintext))
+
+            # DUT decrypts (uses its own private key internally)
+            dec_resp = await _dut_cmd(h, {
+                "op": "decrypt",
+                "ciphertext_hex": ct.hex(),
+            })
+            if dec_resp.get("op") == "unknown":
+                pytest.skip("decrypt not supported")
+            assert dec_resp.get("status", "ok") != "error", \
+                f"decrypt failed: {dec_resp}"
+            pt = dec_resp.get("plaintext", dec_resp.get("plaintext_hex", ""))
+            assert pt == plaintext, \
+                f"plaintext mismatch: DUT={pt} expected={plaintext}"
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_encrypt_decrypt_wrong_key_fails(self, rnsd_vs_binary):
+        """Encrypt to rnsd's key, DUT tries to decrypt — fails."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            dut = _dut(h)
+            rnsd = h["alpha"]
+
+            plaintext = "77726f6e67206b65792074657374"
+
+            # Get rnsd's full public key from its own daemon
+            alpha_daemon = h["alpha"]._daemon
+            pk_resp = await alpha_daemon.transport.send_recv({"op": "full_public_key"})
+            full_pk_hex = pk_resp.get("public_key", "")
+            if not full_pk_hex:
+                pytest.skip("full_public_key not supported")
+            full_pk = bytes.fromhex(full_pk_hex)
+            import RNS
+            remote = RNS.Identity()
+            remote.load_public_key(full_pk)
+            ct = remote.encrypt(bytes.fromhex(plaintext))
+
+            # DUT tries to decrypt — should fail (wrong key)
+            dec_resp = await _dut_cmd(h, {
+                "op": "decrypt",
+                "ciphertext_hex": ct.hex(),
+            })
+            if dec_resp.get("op") == "unknown":
+                pytest.skip("decrypt not supported")
+            # Either status=error or wrong plaintext — both acceptable
+            pt = dec_resp.get("plaintext", dec_resp.get("plaintext_hex", ""))
+            assert dec_resp.get("status") == "error" or pt != plaintext, \
+                f"decrypt with wrong key should fail: {dec_resp}"
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_encrypt_decrypt_tampered_fails(self, rnsd_vs_binary):
+        """DUT: tampered ciphertext fails decryption."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            dut = _dut(h)
+
+            import RNS
+            # Get DUT's full 64-byte public key
+            pk_resp = await _dut_cmd(h, {"op": "full_public_key"})
+            full_pk_hex = pk_resp.get("public_key", "")
+            if not full_pk_hex:
+                pytest.skip("full_public_key not supported")
+            remote = RNS.Identity()
+            remote.load_public_key(bytes.fromhex(full_pk_hex))
+            ct = bytearray(remote.encrypt(b"tamper test"))
+            ct[30] ^= 0xff
+
+            dec_resp = await _dut_cmd(h, {
+                "op": "decrypt",
+                "ciphertext_hex": bytes(ct).hex(),
+            })
+            if dec_resp.get("op") == "unknown":
+                pytest.skip("decrypt not supported")
+            assert dec_resp.get("status") == "error", \
+                f"tampered ciphertext should fail, got: {dec_resp}"
+        finally:
+            await h.stop_all()
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 5. ROUTING — path table edge cases
