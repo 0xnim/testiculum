@@ -388,7 +388,7 @@ class TestErrorHandling:
         h = NodeHarness(rnsd_vs_binary)
         try:
             await h.start_all()
-            resp = await _dut(h).initiate_link("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0")
+            resp = await _dut(h).initiate_link("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0", peer=None)
             assert resp.get("status") == "error", f"expected error, got {resp}"
         finally:
             await h.stop_all()
@@ -458,7 +458,7 @@ class TestLinkAndData:
             await _dut(h).announce("link_ad")
             await h["alpha"].announce("link_ad")
             await asyncio.sleep(3)
-            resp = await h["alpha"].initiate_link(_dut(h).identity_hex)
+            resp = await h["alpha"].initiate_link(_dut(h).identity_hex, peer=_dut(h))
             assert resp.get("status") == "ok"
         finally:
             await h.stop_all()
@@ -473,7 +473,7 @@ class TestLinkAndData:
             await _dut(h).announce("link_da")
             await h["alpha"].announce("link_da")
             await asyncio.sleep(3)
-            resp = await _dut(h).initiate_link(h["alpha"].identity_hex)
+            resp = await _dut(h).initiate_link(h["alpha"].identity_hex, peer=h["alpha"])
             assert resp.get("status") == "ok"
         finally:
             await h.stop_all()
@@ -492,9 +492,8 @@ class TestLinkAndData:
             await asyncio.sleep(3)
 
             # DUT initiates link to rnsd
-            link_resp = await dut.initiate_link(rnsd.identity_hex)
-            if link_resp.get("status") != "ok" or not link_resp.get("link_active"):
-                pytest.skip("link not active")
+            link_resp = await dut.initiate_link(rnsd.identity_hex, peer=rnsd)
+            assert link_resp.get("status") == "ok", f"link failed: {link_resp}"
 
             payload = "68656c6c6f"  # "hello"
             await dut.send_over_link(payload)
@@ -519,9 +518,8 @@ class TestLinkAndData:
             await asyncio.sleep(3)
 
             # rnsd initiates link to DUT
-            link_resp = await rnsd.initiate_link(dut.identity_hex)
-            if link_resp.get("status") != "ok" or not link_resp.get("link_active"):
-                pytest.skip("link not active")
+            link_resp = await rnsd.initiate_link(dut.identity_hex, peer=dut)
+            assert link_resp.get("status") == "ok", f"link failed: {link_resp}"
 
             payload = "776f726c64"  # "world"
             await rnsd.send_over_link(payload)

@@ -184,9 +184,13 @@ class BinaryNode(BaseNode):
         assert self._daemon, "Node not started"
         return await self._daemon.has_path(target_hex)
 
-    async def initiate_link(self, target_hex: str) -> dict:
+    async def initiate_link(self, target_hex: str, pub_key_hex: str = "", app_name: str = "", peer=None) -> dict:
         assert self._daemon, "Node not started"
-        return await self._daemon.initiate_link(target_hex)
+        pk = pub_key_hex
+        if not pk and peer:
+            pk = getattr(peer, "full_pub_key", "") or getattr(peer, "pub_key", "") or ""
+        pname = app_name or getattr(self._daemon, "_last_app_name", "test")
+        return await self._daemon.initiate_link(target_hex, pub_key_hex=pk, app_name=pname)
 
     async def send_over_link(self, data_hex: str) -> dict:
         assert self._daemon, "Node not started"

@@ -125,6 +125,7 @@ class DaemonNode(BaseNode):
         )
         if resp.get("op") == "announce":
             self._dest_hash_val = resp.get("dest_hash")
+            self._last_app_name = app_name
         return resp
 
     async def seed_peer(self, peer) -> dict:
@@ -152,10 +153,11 @@ class DaemonNode(BaseNode):
         })
         return resp.get("result", False)
 
-    async def initiate_link(self, target_hex: str, pub_key_hex: str = "", app_name: str = "test") -> dict:
-        cmd = {"op": "initiate_link", "target": target_hex, "app_name": app_name}
+    async def initiate_link(self, target_hex: str, pub_key_hex: str = "", app_name: str = "", peer=None) -> dict:
+        cmd = {"op": "initiate_link", "target": target_hex}
         if pub_key_hex:
             cmd["pub_key"] = pub_key_hex
+        cmd["app_name"] = app_name or getattr(self, "_last_app_name", "test")
         return await self._transport.send_recv(cmd, timeout=120.0)
 
     async def send_over_link(self, data_hex: str) -> dict:
