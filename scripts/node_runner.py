@@ -423,7 +423,13 @@ def main() -> None:
 
     def resource_cb(resource):
         try:
-            received_resources.append(bytes(resource.data))
+            # resource.data may be a file-like BufferedReader when the callback
+            # fires (RNS.Resource stores completed data on disk). Read its
+            # contents if needed.
+            if hasattr(resource.data, 'read'):
+                received_resources.append(resource.data.read())
+            else:
+                received_resources.append(resource.data)
         except Exception as e:
             import sys
             print(f"RESOURCE_CB ERROR: {e}", file=sys.stderr, flush=True)
