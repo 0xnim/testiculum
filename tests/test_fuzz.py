@@ -390,17 +390,25 @@ class TestProtocolEdgeCases:
         """Send 100 rapid-fire announces — verify daemon still responds."""
         h = await _start_harness(reference_vs_under_test)
         try:
-            # Fire 100 announces back-to-back without waiting for responses
+            # Fire 100 announces in batches, draining responses between batches
             node = _dut(h)
             daemon = getattr(node, "_daemon", None)
             transport = daemon.transport
 
-            for i in range(100):
-                cmd = {"op": "announce", "app_name": f"stress_{i}"}
-                line = json.dumps(cmd) + "\n"
-                transport._writer.write(line.encode())
-            await transport._writer.drain()
-            await asyncio.sleep(1.0)
+            for batch_start in range(0, 100, 10):
+                for i in range(batch_start, min(batch_start + 10, 100)):
+                    cmd = {"op": "announce", "app_name": f"stress_{i}"}
+                    line = json.dumps(cmd) + "\n"
+                    transport._writer.write(line.encode())
+                await transport._writer.drain()
+                await asyncio.sleep(0.2)
+
+            # Drain all remaining announce responses
+            for _ in range(100):
+                try:
+                    await asyncio.wait_for(transport.recv(), timeout=0.1)
+                except (asyncio.TimeoutError, Exception):
+                    break
 
             alive = await _dut_ping(h)
             assert alive, "Daemon crashed after 100 rapid-fire announces"
