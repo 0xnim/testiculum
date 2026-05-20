@@ -1276,21 +1276,24 @@ class TestCryptoPrimitives:
 
             # Test representative flag combinations
             combos = [
-                (0, 0, 0, 0, 0),  # HEADER_1, data, single
-                (0, 1, 0, 0, 1),  # HEADER_1, group announce
-                (1, 0, 1, 0, 0),  # HEADER_2, context
-                (1, 3, 0, 1, 2),  # HEADER_2, link, transport, linkreq
+                ("", 0, 0, 0, 0, 0),  # HEADER_1, data, single
+                ("", 0, 1, 0, 0, 1),  # HEADER_1, group announce
+                ("11111111111111111111111111111111", 1, 0, 1, 0, 0),  # HEADER_2, context
+                ("22222222222222222222222222222222", 1, 3, 0, 1, 2),  # HEADER_2, link, transport, linkreq
             ]
 
-            for ht, dt, ctx, tr, pt in combos:
-                pack_resp = await _dut_cmd(h, {
+            for tid, ht, dt, ctx, tr, pt in combos:
+                pack_cmd = {
                     "op": "packet_pack",
                     "header_type": ht, "dest_type": dt,
                     "context_flag": ctx, "transport_flag": tr,
                     "packet_type": pt,
                     "destination_hash": dh,
                     "payload": payload,
-                })
+                }
+                if tid:
+                    pack_cmd["transport_id"] = tid
+                pack_resp = await _dut_cmd(h, pack_cmd)
                 if pack_resp.get("op") == "unknown":
                     pytest.skip("packet_pack not supported")
 
