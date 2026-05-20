@@ -855,3 +855,499 @@ class TestHashFunctions:
                 pytest.skip("truncated_hash not supported")
         finally:
             await h.stop_all()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 12. CRYPTO PRIMITIVES — HKDF, Token AEAD, ECDH, Packet golden vectors
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestCryptoPrimitives:
+    """Low-level crypto: HKDF extract/expand, Token AEAD, ECDH, packet pack/unpack."""
+
+    # ── HKDF ─────────────────────────────────────────────────────────────
+
+    @pytest.mark.asyncio
+    async def test_hkdf_extract_deterministic(self, rnsd_vs_binary):
+        """DUT: HKDF-Extract with same salt+IKM produces same PRK."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            salt = "a1b2c3d4" + "00" * 28  # 32 bytes
+            ikm = "deadbeef" + "11" * 14    # 18 bytes
+
+            resp1 = await _dut_cmd(h, {
+                "op": "hkdf_extract", "salt_hex": salt, "ikm_hex": ikm,
+            })
+            if resp1.get("op") == "unknown":
+                pytest.skip("hkdf_extract not supported")
+            prk1 = resp1.get("prk_hex", "")
+            assert len(prk1) == 64, f"PRK should be 32 bytes, got {len(prk1)//2}"
+
+            resp2 = await _dut_cmd(h, {
+                "op": "hkdf_extract", "salt_hex": salt, "ikm_hex": ikm,
+            })
+            assert resp2.get("prk_hex") == prk1, "HKDF-Extract not deterministic"
+
+            # Different salt → different PRK
+            resp3 = await _dut_cmd(h, {
+                "op": "hkdf_extract", "salt_hex": "ff" * 32, "ikm_hex": ikm,
+            })
+            assert resp3.get("prk_hex") != prk1, \
+                "different salt should produce different PRK"
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_hkdf_extract_matches_local(self, rnsd_vs_binary):
+        """DUT: HKDF-Extract matches local computation."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            import hashlib, hmac
+            salt = "aabbccdd11223344" + "00" * 16
+            ikm = "0123456789abcdef"
+
+            resp = await _dut_cmd(h, {
+                "op": "hkdf_extract", "salt_hex": salt, "ikm_hex": ikm,
+            })
+            if resp.get("op") == "unknown":
+                pytest.skip("hkdf_extract not supported")
+
+            expected = hmac.new(
+                bytes.fromhex(salt), bytes.fromhex(ikm), hashlib.sha256
+            ).hexdigest()
+            assert resp.get("prk_hex") == expected, \
+                f"PRK mismatch: DUT={resp.get('prk_hex')} expected={expected}"
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_hkdf_expand_multiple_lengths(self, rnsd_vs_binary):
+        """DUT: HKDF-Expand produces correct output lengths (16, 32, 64)."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            import hashlib, hmac
+            prk = "ab" * 32  # 32-byte PRK
+            info = "726e73"   # "rns"
+
+            for length in [16, 32, 64]:
+                resp = await _dut_cmd(h, {
+                    "op": "hkdf_expand",
+                    "prk_hex": prk,
+                    "info_hex": info,
+                    "length": length,
+                })
+                if resp.get("op") == "unknown":
+                    pytest.skip("hkdf_expand not supported")
+                output = resp.get("output_hex", "")
+                assert len(output) == length * 2, \
+                    f"expected {length} bytes, got {len(output)//2}"
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_hkdf_roundtrip(self, rnsd_vs_binary):
+        """DUT: HKDF-Extract + HKDF-Expand = valid derived key."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            import hashlib, hmac
+
+            salt = "73616c7400" + "00" * 14  # "salt\0" + pad
+            ikm = "1122334455667788aabbccdd"
+            info = "6c696e6b206b6579"  # "link key"
+            length = 64
+
+            # Extract
+            ext_resp = await _dut_cmd(h, {
+                "op": "hkdf_extract", "salt_hex": salt, "ikm_hex": ikm,
+            })
+            if ext_resp.get("op") == "unknown":
+                pytest.skip("hkdf not supported")
+            prk = ext_resp.get("prk_hex", "")
+
+            # Expand
+            exp_resp = await _dut_cmd(h, {
+                "op": "hkdf_expand",
+                "prk_hex": prk,
+                "info_hex": info,
+                "length": length,
+            })
+            output = exp_resp.get("output_hex", "")
+
+            # Locally compute expected
+            expected_prk = hmac.new(
+                bytes.fromhex(salt), bytes.fromhex(ikm), hashlib.sha256
+            ).hexdigest()
+            assert prk == expected_prk, \
+                f"PRK mismatch: DUT={prk} expected={expected_prk}"
+
+            # HKDF-Expand locally
+            expected_output = _local_hkdf_expand(
+                bytes.fromhex(expected_prk),
+                bytes.fromhex(info),
+                length,
+            ).hex()
+            assert output == expected_output, \
+                f"HKDF output mismatch: DUT={output} expected={expected_output}"
+        finally:
+            await h.stop_all()
+
+    # ── Token AEAD ───────────────────────────────────────────────────────
+
+    @pytest.mark.asyncio
+    async def test_token_encrypt_decrypt_roundtrip(self, rnsd_vs_binary):
+        """DUT: token_encrypt then token_decrypt returns original plaintext."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            plaintext = "48656c6c6f205254435020546f6b656e"  # "Hello RTCP Token"
+            key = "ab" * 64  # 64-byte key (AES + HMAC)
+
+            # Encrypt
+            enc_resp = await _dut_cmd(h, {
+                "op": "token_encrypt",
+                "plaintext_hex": plaintext,
+                "key_hex": key,
+            })
+            if enc_resp.get("op") == "unknown":
+                pytest.skip("token_encrypt not supported")
+            assert enc_resp.get("status") == "ok", \
+                f"encrypt failed: {enc_resp}"
+            ct = enc_resp.get("ciphertext_hex", "")
+            assert len(bytes.fromhex(ct)) >= 48, \
+                f"ciphertext too short: {len(ct)//2} bytes"
+
+            # Decrypt
+            dec_resp = await _dut_cmd(h, {
+                "op": "token_decrypt",
+                "ciphertext_hex": ct,
+                "key_hex": key,
+            })
+            assert dec_resp.get("status") == "ok", \
+                f"decrypt failed: {dec_resp}"
+            assert dec_resp.get("plaintext_hex") == plaintext, \
+                f"plaintext mismatch: DUT={dec_resp.get('plaintext_hex')} expected={plaintext}"
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_token_wrong_key_rejected(self, rnsd_vs_binary):
+        """DUT: token_decrypt with wrong key returns error."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            plaintext = "736f6d652064617461"  # "some data"
+            good_key = "01" * 64
+            bad_key = "ff" * 64
+
+            enc_resp = await _dut_cmd(h, {
+                "op": "token_encrypt",
+                "plaintext_hex": plaintext,
+                "key_hex": good_key,
+            })
+            if enc_resp.get("op") == "unknown":
+                pytest.skip("token ops not supported")
+            assert enc_resp.get("status") == "ok"
+            ct = enc_resp.get("ciphertext_hex", "")
+
+            # Decrypt with wrong key → must fail
+            dec_resp = await _dut_cmd(h, {
+                "op": "token_decrypt",
+                "ciphertext_hex": ct,
+                "key_hex": bad_key,
+            })
+            assert dec_resp.get("status") == "error", \
+                f"wrong key should fail, got: {dec_resp}"
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_token_tampered_rejected(self, rnsd_vs_binary):
+        """DUT: tampered ciphertext fails HMAC verification."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            plaintext = "74616d7065722074657374"  # "tamper test"
+            key = "ab" * 64
+
+            enc_resp = await _dut_cmd(h, {
+                "op": "token_encrypt",
+                "plaintext_hex": plaintext,
+                "key_hex": key,
+            })
+            if enc_resp.get("op") == "unknown":
+                pytest.skip("token ops not supported")
+            assert enc_resp.get("status") == "ok"
+            ct = bytes.fromhex(enc_resp.get("ciphertext_hex", ""))
+
+            # Flip a bit in the ciphertext body (not IV, not HMAC)
+            tampered = bytearray(ct)
+            tampered[20] ^= 0x01  # flip a bit in ciphertext
+
+            dec_resp = await _dut_cmd(h, {
+                "op": "token_decrypt",
+                "ciphertext_hex": bytes(tampered).hex(),
+                "key_hex": key,
+            })
+            assert dec_resp.get("status") == "error", \
+                f"tampered ciphertext should fail, got: {dec_resp}"
+        finally:
+            await h.stop_all()
+
+    # ── ECDH ─────────────────────────────────────────────────────────────
+
+    @pytest.mark.asyncio
+    async def test_ecdh_shared_secret_symmetric(self, rnsd_vs_binary):
+        """DUT: ECDH shared secret is symmetric (A×B == B×A)."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            alice_sk = "01" * 64
+            bob_sk = "fe" * 64
+
+            # Get pubkeys via x25519_generate
+            alice_resp = await _dut_cmd(h, {
+                "op": "x25519_generate", "seed_hex": alice_sk,
+            })
+            if alice_resp.get("status") != "ok":
+                pytest.skip("x25519_generate not supported")
+            alice_pk = alice_resp.get("public_key", "")
+            alice_priv = alice_resp.get("private_key", "")
+            assert len(alice_priv) == 64, "private key should be 32 bytes hex"
+
+            bob_resp = await _dut_cmd(h, {
+                "op": "x25519_generate", "seed_hex": bob_sk,
+            })
+            bob_pk = bob_resp.get("public_key", "")
+            bob_priv = bob_resp.get("private_key", "")
+
+            # A×B
+            resp_ab = await _dut_cmd(h, {
+                "op": "ecdh_shared",
+                "alice_private_key": alice_priv,
+                "bob_public_key": bob_pk,
+            })
+            if resp_ab.get("op") == "unknown":
+                pytest.skip("ecdh_shared not supported")
+            assert resp_ab.get("status", "ok") != "error", \
+                f"A×B failed: {resp_ab}"
+            shared_ab = resp_ab.get("shared_secret_hex", "")
+
+            # B×A (same shared secret)
+            resp_ba = await _dut_cmd(h, {
+                "op": "ecdh_shared",
+                "alice_private_key": bob_priv,
+                "bob_public_key": alice_pk,
+            })
+            shared_ba = resp_ba.get("shared_secret_hex", "")
+            assert shared_ab == shared_ba, \
+                f"ECDH not symmetric: A×B={shared_ab} B×A={shared_ba}"
+
+            # Shared secret is 32 bytes
+            assert len(shared_ab) == 64, \
+                f"shared secret should be 32 bytes, got {len(shared_ab)//2}"
+        finally:
+            await h.stop_all()
+
+    # ── Packet golden vectors ────────────────────────────────────────────
+
+    @pytest.mark.asyncio
+    async def test_packet_pack_header1_roundtrip(self, rnsd_vs_binary):
+        """DUT: pack HEADER_1, then unpack → same fields."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            fields = {
+                "header_type": 0,
+                "dest_type": 0,
+                "context_flag": 0,
+                "transport_flag": 0,
+                "packet_type": 0,
+                "destination_hash": "deadbeefdeadbeefdeadbeefdeadbeef",
+                "payload": "68656c6c6f20726e73",  # "hello rns"
+            }
+
+            pack_resp = await _dut_cmd(h, {**fields, "op": "packet_pack"})
+            if pack_resp.get("op") == "unknown":
+                pytest.skip("packet_pack not supported")
+            packet_hex = pack_resp.get("packet_hex", "")
+
+            un_resp = await _dut_cmd(h, {
+                "op": "packet_unpack", "packet_hex": packet_hex,
+            })
+            if un_resp.get("op") == "unknown":
+                pytest.skip("packet_unpack not supported")
+            assert un_resp.get("status") == "ok", \
+                f"unpack failed: {un_resp}"
+
+            assert un_resp.get("header_type") == 0
+            assert un_resp.get("destination_hash") == fields["destination_hash"]
+            assert un_resp.get("payload") == fields["payload"]
+            assert un_resp.get("hash_valid") is True, \
+                "packet hash should be valid"
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_packet_pack_header2_with_transport(self, rnsd_vs_binary):
+        """DUT: pack HEADER_2 with transport_id, unpack → correct."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            fields = {
+                "header_type": 1,
+                "dest_type": 0,
+                "context_flag": 0,
+                "transport_flag": 1,
+                "packet_type": 0,
+                "destination_hash": "aaaabbbbccccddddaaaabbbbccccdddd",
+                "transport_id": "11112222333344445555666677778888",
+                "payload": "7061796c6f6164",  # "payload"
+            }
+
+            pack_resp = await _dut_cmd(h, {**fields, "op": "packet_pack"})
+            if pack_resp.get("op") == "unknown":
+                pytest.skip("packet_pack not supported")
+            packet_hex = pack_resp.get("packet_hex", "")
+
+            un_resp = await _dut_cmd(h, {
+                "op": "packet_unpack", "packet_hex": packet_hex,
+            })
+            if un_resp.get("op") == "unknown":
+                pytest.skip("packet_unpack not supported")
+
+            assert un_resp.get("header_type") == 1
+            assert un_resp.get("transport_id") == fields["transport_id"]
+            assert un_resp.get("payload") == fields["payload"]
+            assert un_resp.get("hash_valid") is True
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_packet_tampered_hash_invalid(self, rnsd_vs_binary):
+        """DUT: tampered packet → hash_valid=False."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            fields = {
+                "header_type": 0, "dest_type": 0, "context_flag": 0,
+                "transport_flag": 0, "packet_type": 0,
+                "destination_hash": "cccccccccccccccccccccccccccccccc",
+                "payload": "61626364",
+            }
+
+            pack_resp = await _dut_cmd(h, {**fields, "op": "packet_pack"})
+            if pack_resp.get("op") == "unknown":
+                pytest.skip("packet_pack not supported")
+            packet = bytearray(bytes.fromhex(pack_resp.get("packet_hex", "")))
+
+            # Flip a bit in the payload (byte 18, after flags+dest)
+            if len(packet) > 18:
+                packet[18] ^= 0xff
+            else:
+                pytest.skip("packet too short to tamper")
+
+            un_resp = await _dut_cmd(h, {
+                "op": "packet_unpack", "packet_hex": bytes(packet).hex(),
+            })
+            if un_resp.get("op") == "unknown":
+                pytest.skip("packet_unpack not supported")
+
+            assert un_resp.get("status") == "ok", \
+                f"unpack failed: {un_resp}"
+            assert un_resp.get("hash_valid") is False, \
+                "tampered packet should have invalid hash"
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_packet_all_flag_combinations(self, rnsd_vs_binary):
+        """DUT: pack/unpack preserves all flag combinations."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            import itertools
+
+            dh = "deadbeefdeadbeefdeadbeefdeadbeef"
+            payload = "0123456789abcdef"
+
+            # Test representative flag combinations
+            combos = [
+                (0, 0, 0, 0, 0),  # HEADER_1, data, single
+                (0, 1, 0, 0, 1),  # HEADER_1, group announce
+                (1, 0, 1, 0, 0),  # HEADER_2, context
+                (1, 3, 0, 1, 2),  # HEADER_2, link, transport, linkreq
+            ]
+
+            for ht, dt, ctx, tr, pt in combos:
+                pack_resp = await _dut_cmd(h, {
+                    "op": "packet_pack",
+                    "header_type": ht, "dest_type": dt,
+                    "context_flag": ctx, "transport_flag": tr,
+                    "packet_type": pt,
+                    "destination_hash": dh,
+                    "payload": payload,
+                })
+                if pack_resp.get("op") == "unknown":
+                    pytest.skip("packet_pack not supported")
+
+                un_resp = await _dut_cmd(h, {
+                    "op": "packet_unpack",
+                    "packet_hex": pack_resp.get("packet_hex", ""),
+                })
+                if un_resp.get("op") == "unknown":
+                    pytest.skip("packet_unpack not supported")
+
+                assert un_resp.get("header_type") == ht
+                assert un_resp.get("dest_type") == dt
+                assert un_resp.get("context_flag") == ctx
+                assert un_resp.get("transport_flag") == tr
+                assert un_resp.get("packet_type") == pt
+                assert un_resp.get("hash_valid") is True
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_packet_empty_payload_pack_unpack(self, rnsd_vs_binary):
+        """DUT: empty payload roundtrips through pack/unpack."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            fields = {
+                "op": "packet_pack",
+                "header_type": 0, "dest_type": 0,
+                "context_flag": 0, "transport_flag": 0, "packet_type": 0,
+                "destination_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "payload": "",
+            }
+            pack_resp = await _dut_cmd(h, fields)
+            if pack_resp.get("op") == "unknown":
+                pytest.skip("packet_pack not supported")
+
+            un_resp = await _dut_cmd(h, {
+                "op": "packet_unpack",
+                "packet_hex": pack_resp.get("packet_hex", ""),
+            })
+            if un_resp.get("op") == "unknown":
+                pytest.skip("packet_unpack not supported")
+
+            assert un_resp.get("payload") == ""
+            assert un_resp.get("hash_valid") is True
+        finally:
+            await h.stop_all()
+
+
+def _local_hkdf_expand(prk: bytes, info: bytes, length: int) -> bytes:
+    """Local HKDF-Expand for cross-validation in tests."""
+    import hashlib, hmac
+    hash_len = 32
+    n = (length + hash_len - 1) // hash_len
+    result = bytearray()
+    t = b""
+    for i in range(1, n + 1):
+        t = hmac.new(prk, t + info + bytes([i]), hashlib.sha256).digest()
+        result.extend(t)
+    return bytes(result[:length])

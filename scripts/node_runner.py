@@ -51,6 +51,135 @@ def _full_hash(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
 
 
+def _hkdf_extract(salt: bytes, ikm: bytes) -> bytes:
+    """HKDF-Extract: PRK = HMAC-SHA256(salt, IKM)."""
+    return hmac_mod.new(salt, ikm, hashlib.sha256).digest()
+
+
+def _hkdf_expand(prk: bytes, info: bytes, length: int) -> bytes:
+    """HKDF-Expand: OKM = T(1) || T(2) || ..."""
+    hash_len = 32  # SHA-256 output length
+    n = (length + hash_len - 1) // hash_len
+    result = bytearray()
+    t = b""
+    for i in range(1, n + 1):
+        t = hmac_mod.new(prk, t + info + bytes([i]), hashlib.sha256).digest()
+        result.extend(t)
+    return bytes(result[:length])
+
+
+def _token_encrypt(plaintext: bytes, key: bytes) -> bytes:
+    """RNS Token encryption: AES-256-CBC + HMAC-SHA256.
+
+    Key is 64 bytes: first 32 = AES key, last 32 = HMAC key.
+    Output: IV(16) + ciphertext(N) + HMAC(32)
+    """
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    aes_key = key[:32]
+    hmac_key = key[32:64]
+    iv = os.urandom(16)
+
+    cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
+    encryptor = cipher.encryptor()
+
+    pad_len = 16 - (len(plaintext) % 16)
+    padded = plaintext + bytes([pad_len] * pad_len)
+
+    ciphertext = encryptor.update(padded) + encryptor.finalize()
+    mac = hmac_mod.new(hmac_key, iv + ciphertext, hashlib.sha256).digest()
+    return iv + ciphertext + mac
+
+
+def _token_decrypt(data: bytes, key: bytes) -> bytes:
+    """RNS Token decryption: verify HMAC, then AES-256-CBC decrypt."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    aes_key = key[:32]
+    hmac_key = key[32:64]
+
+    if len(data) < 48:
+        raise ValueError("data too short for token")
+
+    iv = data[:16]
+    mac = data[-32:]
+    ciphertext = data[16:-32]
+
+    expected_mac = hmac_mod.new(hmac_key, iv + ciphertext, hashlib.sha256).digest()
+    if not hmac_mod.compare_digest(mac, expected_mac):
+        raise ValueError("HMAC mismatch — data tampered or wrong key")
+
+    cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
+    decryptor = cipher.decryptor()
+    padded = decryptor.update(ciphertext) + decryptor.finalize()
+
+    pad_len = padded[-1]
+    if pad_len < 1 or pad_len > 16:
+        raise ValueError("invalid padding")
+    return padded[:-pad_len]
+
+
+def _ecdh_shared(alice_sk: bytes, bob_pk: bytes) -> bytes:
+    """Compute X25519 ECDH shared secret.
+
+    alice_sk: Alice's 32-byte X25519 private key (Ed25519 seed, clamped)
+    bob_pk: Bob's 32-byte X25519 public key (first 32 bytes of full 64-byte pubkey)
+
+    Returns 32-byte shared secret.
+    """
+    from cryptography.hazmat.primitives.asymmetric.x25519 import (
+        X25519PrivateKey,
+        X25519PublicKey,
+    )
+
+    alice_priv = X25519PrivateKey.from_private_bytes(alice_sk)
+    bob_pub = X25519PublicKey.from_public_bytes(bob_pk)
+    return alice_priv.exchange(bob_pub)
+
+
+def _packet_pack(header_type: int, dest_type: int, context_flag: int,
+                 transport_flag: int, packet_type: int,
+                 destination_hash: bytes, payload: bytes,
+                 transport_id: bytes | None = None) -> bytes:
+    """Pack a minimal RNS packet (same format as RNS.Packet)."""
+    flags = _packet_flags(header_type, dest_type, context_flag, transport_flag, packet_type)
+    raw = bytearray()
+    raw.append(flags)
+    raw.extend(destination_hash[:16])
+    if header_type == 1 and transport_id:
+        raw.extend(transport_id[:16])
+    raw.extend(payload)
+    pkt_hash = hashlib.sha256(bytes(raw)).digest()[:4]
+    raw.extend(pkt_hash)
+    return bytes(raw)
+
+
+def _packet_unpack(raw: bytes) -> dict:
+    """Unpack a minimal RNS packet, returning all fields."""
+    if len(raw) < 17:
+        raise ValueError("packet too short")
+    flags = raw[0]
+    parsed = _parse_flags(flags)
+    dest_hash = raw[1:17]
+    offset = 17
+    transport_id = None
+    if parsed["header_type"] == 1:
+        transport_id = raw[offset:offset + 16]
+        offset += 16
+    payload = raw[offset:-4]
+    pkt_hash = raw[-4:]
+    expected_hash = hashlib.sha256(raw[:-4]).digest()[:4]
+    hash_valid = pkt_hash == expected_hash
+    return {
+        **parsed,
+        "destination_hash": dest_hash.hex(),
+        "transport_id": transport_id.hex() if transport_id else "",
+        "payload": payload.hex(),
+        "packet_hash": pkt_hash.hex(),
+        "hash_valid": hash_valid,
+    }
+
+
 def _truncated_hash(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()[:16]
 
@@ -560,6 +689,85 @@ def main() -> None:
                 data = bytes.fromhex(cmd.get("data_hex", ""))
                 ph = hashlib.sha256(data).digest()[:16]
                 send({"op": "resource_part_hash", "part_hash_hex": ph.hex()})
+
+            # ── HKDF opcodes ──
+            elif op == "hkdf_extract":
+                salt = bytes.fromhex(cmd.get("salt_hex", ""))
+                ikm = bytes.fromhex(cmd.get("ikm_hex", ""))
+                prk = _hkdf_extract(salt, ikm)
+                send({"op": "hkdf_extract", "prk_hex": prk.hex()})
+
+            elif op == "hkdf_expand":
+                prk = bytes.fromhex(cmd.get("prk_hex", ""))
+                info = bytes.fromhex(cmd.get("info_hex", ""))
+                length = cmd.get("length", 32)
+                output = _hkdf_expand(prk, info, length)
+                send({"op": "hkdf_expand", "output_hex": output.hex()})
+
+            # ── Token encrypt/decrypt opcodes ──
+            elif op == "token_encrypt":
+                try:
+                    plaintext = bytes.fromhex(cmd.get("plaintext_hex", ""))
+                    key = bytes.fromhex(cmd.get("key_hex", ""))
+                    if len(key) != 64:
+                        send({"op": "token_encrypt", "status": "error",
+                               "error": f"key must be 64 bytes, got {len(key)}"})
+                    else:
+                        ct = _token_encrypt(plaintext, key)
+                        send({"op": "token_encrypt", "status": "ok",
+                               "ciphertext_hex": ct.hex()})
+                except Exception as e:
+                    send({"op": "token_encrypt", "status": "error", "error": str(e)})
+
+            elif op == "token_decrypt":
+                try:
+                    data = bytes.fromhex(cmd.get("ciphertext_hex", ""))
+                    key = bytes.fromhex(cmd.get("key_hex", ""))
+                    if len(key) != 64:
+                        send({"op": "token_decrypt", "status": "error",
+                               "error": f"key must be 64 bytes, got {len(key)}"})
+                    else:
+                        pt = _token_decrypt(data, key)
+                        send({"op": "token_decrypt", "status": "ok",
+                               "plaintext_hex": pt.hex()})
+                except Exception as e:
+                    send({"op": "token_decrypt", "status": "error", "error": str(e)})
+
+            # ── ECDH opcodes ──
+            elif op == "ecdh_shared":
+                alice_sk = bytes.fromhex(cmd.get("alice_private_key", ""))
+                bob_pk = bytes.fromhex(cmd.get("bob_public_key", ""))
+                try:
+                    shared = _ecdh_shared(alice_sk, bob_pk)
+                    send({"op": "ecdh_shared", "shared_secret_hex": shared.hex()})
+                except Exception as e:
+                    send({"op": "ecdh_shared", "status": "error", "error": str(e)})
+
+            # ── Packet pack/unpack opcodes ──
+            elif op == "packet_pack":
+                dh = bytes.fromhex(cmd.get("destination_hash", ""))
+                payload = bytes.fromhex(cmd.get("payload", ""))
+                tid_hex = cmd.get("transport_id", "")
+                tid = bytes.fromhex(tid_hex) if tid_hex else None
+                raw = _packet_pack(
+                    header_type=cmd.get("header_type", 0),
+                    dest_type=cmd.get("dest_type", 0),
+                    context_flag=cmd.get("context_flag", 0),
+                    transport_flag=cmd.get("transport_flag", 0),
+                    packet_type=cmd.get("packet_type", 0),
+                    destination_hash=dh,
+                    payload=payload,
+                    transport_id=tid,
+                )
+                send({"op": "packet_pack", "packet_hex": raw.hex()})
+
+            elif op == "packet_unpack":
+                try:
+                    raw = bytes.fromhex(cmd.get("packet_hex", ""))
+                    result = _packet_unpack(raw)
+                    send({"op": "packet_unpack", "status": "ok", **result})
+                except ValueError as e:
+                    send({"op": "packet_unpack", "status": "error", "error": str(e)})
 
             else:
                 send({"op": "unknown", "command": op})
