@@ -104,6 +104,34 @@ class RnsNode(BaseNode):
                 f"    target_host = 127.0.0.1\n"
                 f"    target_port = {self.forward_port}\n"
             )
+        elif interface_type == "tcp_client+tcp_server":
+            """Compound interface: TCP client + TCP server.
+            Required for intermediate nodes in multi-hop line topologies.
+            Connects to upstream server via forward_port and listens
+            on listen_port for downstream clients.
+            """
+            assert self.forward_port, "TCP client+server needs forward_port"
+            config = (
+                "[logging]\n"
+                "loglevel = 3\n"
+                "\n"
+                "[reticulum]\n"
+                "shared_instance = no\n"
+                "enable_transport = Yes\n"
+                "\n"
+                "[interfaces]\n"
+                "  [[TCPClientInterface]]\n"
+                "    type = TCPClientInterface\n"
+                "    enabled = yes\n"
+                f"    target_host = 127.0.0.1\n"
+                f"    target_port = {self.forward_port}\n"
+                "\n"
+                "  [[TCPServerInterface]]\n"
+                "    type = TCPServerInterface\n"
+                "    enabled = yes\n"
+                f"    listen_port = {self.listen_port}\n"
+                "    listen_ip = 127.0.0.1\n"
+            )
         else:
             # UDP with forwarding
             forward = self.forward_port or self.listen_port

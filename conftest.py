@@ -210,6 +210,38 @@ def two_rnsd_tcp() -> Topology:
     )
 
 
+@pytest.fixture
+def three_rnsd_tcp() -> Topology:
+    """Three rnsd nodes in a TCP line: alpha ↔ beta ↔ gamma.
+
+    alpha = TCPServer (listens on port A)
+    beta  = TCPClient (to alpha) + TCPServer (on port B, for gamma)
+    gamma = TCPClient (to beta)
+    """
+    pa, pb, _ = fresh_triple()
+    return Topology(
+        name="three-rnsd-tcp-line",
+        network=NetworkConfig(type="tcp_pair", ports=[pa, pb]),
+        nodes=[
+            NodeConfig(
+                name="alpha", impl="rnsd",
+                interface="tcp_server", bind=f"127.0.0.1:{pa}",
+            ),
+            NodeConfig(
+                name="beta", impl="rnsd",
+                interface="tcp_client+tcp_server",
+                bind=f"127.0.0.1:{pb}",
+                forward=f"127.0.0.1:{pa}",
+            ),
+            NodeConfig(
+                name="gamma", impl="rnsd",
+                interface="tcp_client", bind="127.0.0.1:0",
+                forward=f"127.0.0.1:{pb}",
+            ),
+        ],
+    )
+
+
 # ── Harness fixtures ───────────────────────────────────────────────────
 
 @pytest.fixture
