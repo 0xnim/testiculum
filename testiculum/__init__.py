@@ -1,9 +1,9 @@
 """
 testiculum — Black-box integration testing for Reticulum networks.
 
-Spawns real daemon processes (rsticulumd, Python RNS), connects them
-over real UDP/TCP, and verifies full-stack behaviour through the daemon
-JSON-line API and raw packet capture.
+Spawns real Reticulum daemon processes (reference: Python RNS),
+connects them over real UDP/TCP, and verifies full-stack behaviour
+through the RTCP JSON-line protocol (see RTCP-SPEC.md).
 
 Any daemon implementation (Rust, Python, Go, Haskell, C, ...) that
 implements the standard JSON-line protocol (see testiculum.protocol)

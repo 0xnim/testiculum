@@ -108,7 +108,7 @@ class TestSeededDiscovery:
 # ── Cross-process announce propagation and link establishment are
 # unreliable on localhost with separate RNS instances. These are
 # documented limitations; the Docker-based test harness (see
-# testiculum/docker_node.py + docs/docker.md) provides the correct
+# the testiculum RTCP spec + Docker docs) provides the correct
 # environment via AutoInterface on a bridge network.                  ──
 
 

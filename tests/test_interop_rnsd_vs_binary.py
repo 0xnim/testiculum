@@ -1,12 +1,14 @@
 """
-Interop tests: Python RNS (reference) vs any RTCP-speaking daemon.
+Interop tests: reference implementation vs any RTCP-speaking daemon under test.
 
 Every test validates the daemon under test (DUT) via the RTCP protocol.
-The rnsd reference node runs alongside it to provide a real Reticulum
-network peer — but all assertions are on the DUT's behavior.
+The reference node (--daemon-type, default: rnsd) runs alongside it to
+provide a real Reticulum network peer — but all assertions target the
+DUT's behavior.
 
 Usage:
-    uv run pytest --daemon-binary=./my-daemon tests/test_interop_rnsd_vs_binary.py -v
+    uv run pytest tests/test_interop_rnsd_vs_binary.py -v  # requires --daemon-binary
+    uv run pytest --daemon-binary=./my-daemon -v
 """
 
 from __future__ import annotations
@@ -49,9 +51,9 @@ class TestIdentity:
     """DUT generates a valid Ed25519 identity and reports it correctly."""
 
     @pytest.mark.asyncio
-    async def test_identity_hex_format(self, rnsd_vs_binary):
+    async def test_identity_hex_format(self, reference_vs_under_test):
         """DUT identity_hex: 32 lowercase hex chars (16 bytes)."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             hx = _dut(h).identity_hex
@@ -62,9 +64,9 @@ class TestIdentity:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_public_key_format(self, rnsd_vs_binary):
+    async def test_public_key_format(self, reference_vs_under_test):
         """DUT pub_key: 64 lowercase hex chars (32 bytes Ed25519)."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             pk = _dut(h).pub_key
@@ -75,9 +77,9 @@ class TestIdentity:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_identity_hash_bytes(self, rnsd_vs_binary):
+    async def test_identity_hash_bytes(self, reference_vs_under_test):
         """DUT identity_hash: 16 bytes matching identity_hex."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             node = _dut(h)
@@ -90,9 +92,9 @@ class TestIdentity:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_identity_stable(self, rnsd_vs_binary):
+    async def test_identity_stable(self, reference_vs_under_test):
         """DUT identity_hex stays the same when queried via identity opcode."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             node = _dut(h)
@@ -113,9 +115,9 @@ class TestLiveness:
     """DUT responds to ping, identity opcode, and unknown opcodes."""
 
     @pytest.mark.asyncio
-    async def test_ping_pong(self, rnsd_vs_binary):
+    async def test_ping_pong(self, reference_vs_under_test):
         """DUT responds to ping with pong."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             resp = await _dut_cmd(h, {"op": "ping"})
@@ -124,9 +126,9 @@ class TestLiveness:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_identity_opcode(self, rnsd_vs_binary):
+    async def test_identity_opcode(self, reference_vs_under_test):
         """DUT identity opcode returns hexhash matching identity_hex."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             node = _dut(h)
@@ -138,9 +140,9 @@ class TestLiveness:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_unknown_opcode(self, rnsd_vs_binary):
+    async def test_unknown_opcode(self, reference_vs_under_test):
         """DUT handles unknown opcode gracefully — no crash."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             resp = await _dut_cmd(h, {"op": "nonexistent_xyz"})
@@ -159,9 +161,9 @@ class TestAnnounce:
     """DUT can register destinations and announce them."""
 
     @pytest.mark.asyncio
-    async def test_announce_returns_ok(self, rnsd_vs_binary):
+    async def test_announce_returns_ok(self, reference_vs_under_test):
         """DUT announce returns status=ok."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             resp = await _dut(h).announce("interop")
@@ -170,9 +172,9 @@ class TestAnnounce:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_announce_sets_dest_hash(self, rnsd_vs_binary):
+    async def test_announce_sets_dest_hash(self, reference_vs_under_test):
         """DUT dest_hash is 32-char lowercase hex after announce."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             await _dut(h).announce("dh_test")
@@ -184,9 +186,9 @@ class TestAnnounce:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_announce_response_has_dest_hash(self, rnsd_vs_binary):
+    async def test_announce_response_has_dest_hash(self, reference_vs_under_test):
         """DUT announce response includes dest_hash field."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             resp = await _dut(h).announce("check_resp")
@@ -196,9 +198,9 @@ class TestAnnounce:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_announce_multiple_app_names(self, rnsd_vs_binary):
+    async def test_announce_multiple_app_names(self, reference_vs_under_test):
         """DUT can announce multiple different app_names."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             node = _dut(h)
@@ -212,9 +214,9 @@ class TestAnnounce:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_announce_without_app_name(self, rnsd_vs_binary):
+    async def test_announce_without_app_name(self, reference_vs_under_test):
         """DUT announce with no app_name parameter uses a default."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             resp = await _dut(h).announce()  # defaults to "test"
@@ -225,9 +227,9 @@ class TestAnnounce:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_announce_idempotent(self, rnsd_vs_binary):
+    async def test_announce_idempotent(self, reference_vs_under_test):
         """DUT: announcing twice with same app_name doesn't error."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             node = _dut(h)
@@ -248,9 +250,9 @@ class TestPathDiscovery:
     """DUT path table operations: seed_peer, has_path, peer_count."""
 
     @pytest.mark.asyncio
-    async def test_no_path_before_seed(self, rnsd_vs_binary):
+    async def test_no_path_before_seed(self, reference_vs_under_test):
         """DUT has_path returns False for peer before seed."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             assert not await _dut(h).has_path(h["alpha"].identity_hex)
@@ -258,24 +260,24 @@ class TestPathDiscovery:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_dut_seeds_rnsd(self, rnsd_vs_binary):
-        """DUT seed_peer(rnsd) → DUT has_path(rnsd) returns True."""
-        h = NodeHarness(rnsd_vs_binary)
+    async def test_seeds_reference(self, reference_vs_under_test):
+        """DUT seed_peer(reference) → DUT has_path(reference) returns True."""
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             dut = _dut(h)
-            rnsd = h["alpha"]
-            resp = await dut.seed_peer(rnsd)
+            ref = h["alpha"]
+            resp = await dut.seed_peer(ref)
             assert resp.get("status") == "ok", f"seed: {resp}"
-            assert await dut.has_path(rnsd.identity_hex), \
-                "DUT should have path to rnsd after seeding"
+            assert await dut.has_path(ref.identity_hex), \
+                "DUT should have path to reference after seeding"
         finally:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_seed_response_shape(self, rnsd_vs_binary):
+    async def test_seed_response_shape(self, reference_vs_under_test):
         """DUT seed_peer response includes target, has_path, status."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             resp = await _dut(h).seed_peer(h["alpha"])
@@ -286,9 +288,9 @@ class TestPathDiscovery:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_has_path_false_for_nonexistent(self, rnsd_vs_binary):
+    async def test_has_path_false_for_nonexistent(self, reference_vs_under_test):
         """DUT has_path returns False for a random identity hash."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             result = await _dut(h).has_path("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0")
@@ -297,9 +299,9 @@ class TestPathDiscovery:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_has_path_false_for_garbage(self, rnsd_vs_binary):
+    async def test_has_path_false_for_garbage(self, reference_vs_under_test):
         """DUT has_path returns False for garbage hashes (no crash)."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             for garbage in [
@@ -313,9 +315,9 @@ class TestPathDiscovery:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_peer_count_zero_before_seed(self, rnsd_vs_binary):
+    async def test_peer_count_zero_before_seed(self, reference_vs_under_test):
         """DUT peer_count returns 0 on a fresh node."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             assert await _dut(h).peer_count() == 0
@@ -323,9 +325,9 @@ class TestPathDiscovery:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_peer_count_after_seed(self, rnsd_vs_binary):
+    async def test_peer_count_after_seed(self, reference_vs_under_test):
         """DUT peer_count increases after seed_peer."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             dut = _dut(h)
@@ -338,9 +340,9 @@ class TestPathDiscovery:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_seed_idempotent(self, rnsd_vs_binary):
+    async def test_seed_idempotent(self, reference_vs_under_test):
         """DUT: seeding the same peer twice is harmless."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             dut = _dut(h)
@@ -352,9 +354,9 @@ class TestPathDiscovery:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_seed_self_does_not_crash(self, rnsd_vs_binary):
+    async def test_seed_self_does_not_crash(self, reference_vs_under_test):
         """DUT: seeding with itself should not crash."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             resp = await _dut(h).seed_peer(_dut(h))
@@ -372,9 +374,9 @@ class TestErrorHandling:
     """DUT returns graceful errors for invalid operations."""
 
     @pytest.mark.asyncio
-    async def test_send_over_link_before_announce(self, rnsd_vs_binary):
+    async def test_send_over_link_before_announce(self, reference_vs_under_test):
         """DUT send_over_link before announce returns error, not crash."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             resp = await _dut(h).send_over_link("deadbeef")
@@ -383,9 +385,9 @@ class TestErrorHandling:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_initiate_link_before_announce(self, rnsd_vs_binary):
+    async def test_initiate_link_before_announce(self, reference_vs_under_test):
         """DUT initiate_link before announce returns error."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             resp = await _dut(h).initiate_link("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0", peer=None)
@@ -394,9 +396,9 @@ class TestErrorHandling:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_link_count_zero_initially(self, rnsd_vs_binary):
+    async def test_link_count_zero_initially(self, reference_vs_under_test):
         """DUT link_count returns 0 on fresh node."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             assert await _dut(h).link_count() == 0
@@ -404,9 +406,9 @@ class TestErrorHandling:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_link_count_stable(self, rnsd_vs_binary):
+    async def test_link_count_stable(self, reference_vs_under_test):
         """DUT link_count doesn't fluctuate on idle node."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             l1 = await _dut(h).link_count()
@@ -416,9 +418,9 @@ class TestErrorHandling:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_recv_poll_empty(self, rnsd_vs_binary):
+    async def test_recv_poll_empty(self, reference_vs_under_test):
         """DUT recv_poll returns empty list on idle node."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             msgs = await _dut(h).recv_poll()
@@ -427,9 +429,9 @@ class TestErrorHandling:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_recv_poll_drains(self, rnsd_vs_binary):
+    async def test_recv_poll_drains(self, reference_vs_under_test):
         """DUT recv_poll is idempotent — second call also empty."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             assert await _dut(h).recv_poll() == []
@@ -439,19 +441,17 @@ class TestErrorHandling:
 
 
 # ═════════════════════════════════════════════════════════════════════
-# 6. LINK + DATA (via seeded path table, no real announce propagation)
+# 6. LINK + DATA (via seeded path table)
 # ═════════════════════════════════════════════════════════════════════
 
 
 class TestLinkAndData:
     """DUT can establish links and exchange data with a peer."""
-    # These work via seed_peer path injection — they don't rely on
-    # announce propagation across UDP boundaries.
 
     @pytest.mark.asyncio
-    async def test_link_rnsd_to_dut(self, rnsd_vs_binary):
-        """DUT receives incoming link request from rnsd."""
-        h = NodeHarness(rnsd_vs_binary)
+    async def test_link_reference_to_dut(self, reference_vs_under_test):
+        """DUT receives incoming link request from reference."""
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             await h.seed_all()
@@ -464,9 +464,9 @@ class TestLinkAndData:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_link_dut_to_rnsd(self, rnsd_vs_binary):
-        """DUT initiates outgoing link to rnsd."""
-        h = NodeHarness(rnsd_vs_binary)
+    async def test_link_dut_to_reference(self, reference_vs_under_test):
+        """DUT initiates outgoing link to reference."""
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             await h.seed_all()
@@ -479,74 +479,69 @@ class TestLinkAndData:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_dut_sends_data_to_rnsd(self, rnsd_vs_binary):
-        """DUT sends data to rnsd — data arrives."""
-        h = NodeHarness(rnsd_vs_binary)
+    async def test_dut_sends_data_to_reference(self, reference_vs_under_test):
+        """DUT sends data to reference — data arrives."""
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             await h.seed_all()
             dut = _dut(h)
-            rnsd = h["alpha"]
+            ref = h["alpha"]
             await dut.announce("dut_out")
-            await rnsd.announce("dut_out")
+            await ref.announce("dut_out")
             await asyncio.sleep(3)
 
-            # DUT initiates link to rnsd
-            link_resp = await dut.initiate_link(rnsd.identity_hex, peer=rnsd)
+            link_resp = await dut.initiate_link(ref.identity_hex, peer=ref)
             assert link_resp.get("status") == "ok", f"link failed: {link_resp}"
 
             payload = "68656c6c6f"  # "hello"
             await dut.send_over_link(payload)
             await asyncio.sleep(2)
 
-            msgs = await rnsd.recv_poll()
-            assert len(msgs) > 0, "rnsd should have received data from DUT"
+            msgs = await ref.recv_poll()
+            assert len(msgs) > 0, "reference should have received data from DUT"
         finally:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_dut_receives_data_from_rnsd(self, rnsd_vs_binary):
-        """DUT receives data from rnsd — recv_poll returns it."""
-        h = NodeHarness(rnsd_vs_binary)
+    async def test_dut_receives_data_from_reference(self, reference_vs_under_test):
+        """DUT receives data from reference — recv_poll returns it."""
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             await h.seed_all()
             dut = _dut(h)
-            rnsd = h["alpha"]
-            await rnsd.announce("rnsd_out")
-            await dut.announce("rnsd_out")
+            ref = h["alpha"]
+            await ref.announce("ref_out")
+            await dut.announce("ref_out")
             await asyncio.sleep(3)
 
-            # rnsd initiates link to DUT
-            link_resp = await rnsd.initiate_link(dut.identity_hex, peer=dut)
+            link_resp = await ref.initiate_link(dut.identity_hex, peer=dut)
             assert link_resp.get("status") == "ok", f"link failed: {link_resp}"
 
             payload = "776f726c64"  # "world"
-            await rnsd.send_over_link(payload)
+            await ref.send_over_link(payload)
             await asyncio.sleep(2)
 
             msgs = await dut.recv_poll()
-            assert len(msgs) > 0, "DUT should have received data from rnsd"
+            assert len(msgs) > 0, "DUT should have received data from reference"
         finally:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_dut_send_data(self, rnsd_vs_binary):
+    async def test_dut_send_data(self, reference_vs_under_test):
         """DUT send_data (not over link) to announced destination."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             await h.seed_all()
             dut = _dut(h)
-            rnsd = h["alpha"]
+            ref = h["alpha"]
 
-            # DUT announces, rnsd announces
             await dut.announce("dut_ann")
-            await rnsd.announce("rnsd_ann")
+            await ref.announce("ref_ann")
 
-            # DUT sends data directly to rnsd's destination
             resp = await dut.send_over_link("cafebabe")
-            # May succeed or error depending on link state — either is acceptable
             assert resp.get("status") in ("ok", "error", "sent"), \
                 f"unexpected: {resp}"
         finally:
@@ -562,22 +557,20 @@ class TestLifecycle:
     """DUT handles start/stop and restart correctly."""
 
     @pytest.mark.asyncio
-    async def test_stop_returns_ok(self, rnsd_vs_binary):
+    async def test_stop_returns_ok(self, reference_vs_under_test):
         """DUT responds to stop — verified by clean teardown in all other tests."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             assert _dut(h).identity_hex is not None
-            # Stop is verified implicitly: the harness calls stop() in the
-            # finally block. If stop fails, the whole test shows errors.
         finally:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_rapid_start_stop_3x(self, rnsd_vs_binary):
+    async def test_rapid_start_stop_3x(self, reference_vs_under_test):
         """DUT survives 3 rapid start/stop cycles."""
         for i in range(3):
-            h = NodeHarness(rnsd_vs_binary)
+            h = NodeHarness(reference_vs_under_test)
             try:
                 await h.start_all()
                 assert _dut(h).identity_hex is not None
@@ -586,24 +579,23 @@ class TestLifecycle:
                 await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_rebind_same_port(self, rnsd_vs_binary):
+    async def test_rebind_same_port(self, reference_vs_under_test):
         """DUT: start→stop→start on same ports — no port conflict."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             first_id = _dut(h).identity_hex
             await h.stop_all()
             await h.start_all()
-            # Fresh start = fresh identity (no key persistence by default)
             assert _dut(h).identity_hex is not None
             assert len(_dut(h).identity_hex) == 32
         finally:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_announce_after_restart(self, rnsd_vs_binary):
+    async def test_announce_after_restart(self, reference_vs_under_test):
         """DUT can announce after a start→stop→start cycle."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             r1 = await _dut(h).announce("round1")
@@ -616,9 +608,9 @@ class TestLifecycle:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_identity_across_operations(self, rnsd_vs_binary):
+    async def test_identity_across_operations(self, reference_vs_under_test):
         """DUT identity_hex stays the same after seed and announce."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             dut = _dut(h)
@@ -639,9 +631,9 @@ class TestStress:
     """DUT handles repeated operations and edge cases."""
 
     @pytest.mark.asyncio
-    async def test_rapid_announce_10x(self, rnsd_vs_binary):
+    async def test_rapid_announce_10x(self, reference_vs_under_test):
         """DUT: 10 rapid announces — no crash, all return ok."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             for i in range(10):
@@ -651,9 +643,9 @@ class TestStress:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_rapid_seed_10x(self, rnsd_vs_binary):
+    async def test_rapid_seed_10x(self, reference_vs_under_test):
         """DUT: 10 rapid seeds — all return ok, final path check works."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             for i in range(10):
@@ -664,9 +656,9 @@ class TestStress:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_interleaved_ops(self, rnsd_vs_binary):
+    async def test_interleaved_ops(self, reference_vs_under_test):
         """DUT: interleaved announce + seed — no deadlock."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             for i in range(5):
@@ -678,9 +670,9 @@ class TestStress:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_consistent_dest_hash_format(self, rnsd_vs_binary):
+    async def test_consistent_dest_hash_format(self, reference_vs_under_test):
         """DUT: all announces produce 32-char lowercase hex dest_hashes."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
             for app in ["fmt_a", "fmt_b", "fmt_long_test_name"]:
@@ -693,9 +685,9 @@ class TestStress:
             await h.stop_all()
 
     @pytest.mark.asyncio
-    async def test_many_seeds(self, rnsd_vs_binary):
+    async def test_many_seeds(self, reference_vs_under_test):
         """DUT: many fake seeds — doesn't corrupt state."""
-        h = NodeHarness(rnsd_vs_binary)
+        h = NodeHarness(reference_vs_under_test)
         try:
             await h.start_all()
 

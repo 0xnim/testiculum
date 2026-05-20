@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 
 class BaseNode(abc.ABC):
-    """Abstract test node — common interface for rsticulumd and rnsd."""
+    """Abstract test node — common interface for all Reticulum daemons under test."""
 
     def __init__(self, name: str):
         self.name = name

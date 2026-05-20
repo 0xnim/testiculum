@@ -45,15 +45,31 @@ class JsonLineTransport:
         logger.debug("[%s] >> %s", self._name, command.get("op", command))
 
     async def recv(self, timeout: float = 15.0) -> dict[str, Any]:
-        """Read one JSON response line."""
-        raw = await asyncio.wait_for(self._reader.readline(), timeout=timeout)
-        if not raw:
-            raise ConnectionError(
-                f"[{self._name}] Connection closed (empty read)"
-            )
-        resp = json.loads(raw.decode())
-        logger.debug("[%s] << %s", self._name, resp.get("op", resp))
-        return resp
+        """Read one JSON response line, skipping non-JSON lines (e.g. startup logs)."""
+        deadline = asyncio.get_event_loop().time() + timeout
+        last_err: Exception | None = None
+        while asyncio.get_event_loop().time() < deadline:
+            raw = await asyncio.wait_for(self._reader.readline(), timeout=timeout)
+            if not raw:
+                raise ConnectionError(
+                    f"[{self._name}] Connection closed (empty read)"
+                )
+            text = raw.decode().strip()
+            if not text:
+                continue
+            try:
+                resp = json.loads(text)
+                logger.debug("[%s] << %s", self._name, resp.get("op", resp))
+                return resp
+            except json.JSONDecodeError:
+                # Non-JSON line (startup log, etc.) — skip and continue
+                logger.debug("[%s] skipping non-JSON: %s", self._name, text[:200])
+                last_err = None
+                continue
+        raise TimeoutError(
+            f"[{self._name}] No valid JSON response after {timeout}s. "
+            f"Last error: {last_err}"
+        )
 
     async def send_recv(
         self, command: dict[str, Any], timeout: float = 15.0

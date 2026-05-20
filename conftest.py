@@ -1,13 +1,13 @@
 """
 Root-level pytest configuration for testiculum.
 
-Primary test target: Python RNS nodes (rnsd) on separate UDP ports with
-bidirectional forwarding. This is the standard approach for local multi-node
-RNS testing — each node listens on its own port and forwards outbound
-packets to the other node's port.
+Daemon-agnostic test framework. All fixtures accept any registered daemon
+type via --daemon-type (default: rnsd — the Python reference). Other
+daemons connect via --daemon-binary speaking RTCP over stdin/stdout.
 
-Supports --daemon-binary and --daemon-args for testing any RTCP-speaking
-daemon against the Python RNS reference implementation.
+Usage:
+    pytest tests/test_cross_daemon.py -v                              # reference pair (rnsd)
+    pytest tests/test_cross_daemon.py --daemon-binary=./my-daemon -v          # cross-impl
 """
 
 from __future__ import annotations
@@ -22,26 +22,31 @@ from testiculum.topology import Topology, NetworkConfig, NodeConfig
 
 logger = logging.getLogger(__name__)
 
-# ── Pytest CLI options ──────────────────────────────────────────────────
 
-# ── Binary daemon config (from --daemon-binary / --daemon-args CLI flags) ──
+# ── Pytest CLI options ──────────────────────────────────────────────────
 
 
 def pytest_addoption(parser):
-    """Add --daemon-binary and --daemon-args for testing arbitrary daemons."""
+    """Add daemon-agnostic CLI options."""
+    parser.addoption(
+        "--daemon-type",
+        action="store",
+        default="rnsd",
+        help="Reference daemon implementation (default: rnsd). "
+             "Built-in: rnsd. All others via --daemon-binary.",
+    )
     parser.addoption(
         "--daemon-binary",
         action="store",
         default=None,
         help="Path to a daemon binary that implements RTCP (stdin/stdout JSON-line protocol). "
-             "When set, tests in test_interop_rnsd_vs_binary.py run against it.",
+             "When set, cross-impl tests run reference (--daemon-type) vs this binary.",
     )
     parser.addoption(
         "--daemon-args",
         action="store",
         default="",
-        help="Space-separated extra CLI arguments for the daemon binary. "
-             "The config directory is passed as the final argument automatically.",
+        help="Space-separated extra CLI arguments for --daemon-binary.",
     )
 
 
@@ -61,7 +66,6 @@ def pytest_configure(config):
         from testiculum import _binary_config
         from testiculum.nodes.binary import create_binary_node
 
-        # Store binary config for the factory to find
         _binary_config.PATH = binary_path
         _binary_config.ARGS = binary_args
         plugin_registry.register("binary", create_binary_node)
@@ -96,61 +100,65 @@ def fresh_triple() -> tuple[int, int, int]:
     return a, b, c
 
 
-# ── Topology fixtures — rnsd on separate UDP with forwarding ───────────
+# ── Topology fixtures — generic daemon pairs ──────────────────────────
+
+
+def _get_daemon_type(config) -> str:
+    return config.getoption("--daemon-type", "rnsd")
+
 
 @pytest.fixture
-def two_rnsd() -> Topology:
-    """Two rnsd nodes, different ports, each forwarding to the other."""
+def daemon_type(request) -> str:
+    """The daemon type under test (from --daemon-type CLI flag)."""
+    return _get_daemon_type(request.config)
+
+
+@pytest.fixture
+def two_node_udp(request) -> Topology:
+    """Two nodes of --daemon-type, UDP forwarding between them."""
+    impl = _get_daemon_type(request.config)
     pa, pb = fresh_pair()
     return Topology(
-        name="two-rnsd-forward",
+        name=f"two-{impl}-udp",
         network=NetworkConfig(type="udp_pair", ports=[pa, pb]),
         nodes=[
-            NodeConfig(name="alpha", impl="rnsd", bind=f"127.0.0.1:{pa}", forward=f"127.0.0.1:{pb}"),
-            NodeConfig(name="beta", impl="rnsd", bind=f"127.0.0.1:{pb}", forward=f"127.0.0.1:{pa}"),
+            NodeConfig(name="alpha", impl=impl, bind=f"127.0.0.1:{pa}", forward=f"127.0.0.1:{pb}"),
+            NodeConfig(name="beta", impl=impl, bind=f"127.0.0.1:{pb}", forward=f"127.0.0.1:{pa}"),
         ],
     )
 
 
 @pytest.fixture
-def three_rnsd() -> Topology:
-    """Three rnsd nodes in a line: alpha ↔ beta ↔ gamma."""
+def three_node_line(request) -> Topology:
+    """Three nodes of --daemon-type in a line: alpha ↔ beta ↔ gamma."""
+    impl = _get_daemon_type(request.config)
     pa, pb, pc = fresh_triple()
     return Topology(
-        name="three-rnsd-line",
+        name=f"three-{impl}-line",
         network=NetworkConfig(type="line", ports=[pa, pb, pc]),
         nodes=[
-            NodeConfig(name="alpha", impl="rnsd", bind=f"127.0.0.1:{pa}", forward=f"127.0.0.1:{pb}"),
-            NodeConfig(name="beta", impl="rnsd", bind=f"127.0.0.1:{pb}", forward=f"127.0.0.1:{pa}"),
-            NodeConfig(name="gamma", impl="rnsd", bind=f"127.0.0.1:{pc}", forward=f"127.0.0.1:{pb}"),
+            NodeConfig(name="alpha", impl=impl, bind=f"127.0.0.1:{pa}", forward=f"127.0.0.1:{pb}"),
+            NodeConfig(name="beta", impl=impl, bind=f"127.0.0.1:{pb}", forward=f"127.0.0.1:{pa}"),
+            NodeConfig(name="gamma", impl=impl, bind=f"127.0.0.1:{pc}", forward=f"127.0.0.1:{pb}"),
         ],
     )
 
 
-# ── Topology fixtures — rnsd vs binary daemon under test ───────────────
-
 @pytest.fixture
-def rnsd_vs_binary(request) -> Topology:
-    """Topology: rnsd TCP server + binary TCP client (reliable links).
-
-    Requires --daemon-binary to be set. Uses TCP to avoid UDP loopback
-    issues that break link establishment.
-    """
-    binary_path = request.config.getoption("--daemon-binary")
-    if not binary_path:
-        pytest.skip("--daemon-binary not set (required for rnsd_vs_binary fixture)")
-
+def two_node_tcp(request) -> Topology:
+    """Two nodes of --daemon-type connected via TCP: server + client."""
+    impl = _get_daemon_type(request.config)
     server_port, _ = fresh_pair()
     return Topology(
-        name="rnsd-vs-binary-tcp",
+        name=f"two-{impl}-tcp",
         network=NetworkConfig(type="tcp_pair", ports=[server_port]),
         nodes=[
             NodeConfig(
-                name="alpha", impl="rnsd",
+                name="alpha", impl=impl,
                 interface="tcp_server", bind=f"127.0.0.1:{server_port}",
             ),
             NodeConfig(
-                name="beta", impl="binary",
+                name="beta", impl=impl,
                 interface="tcp_client", bind="127.0.0.1:0",
                 forward=f"127.0.0.1:{server_port}",
             ),
@@ -159,82 +167,31 @@ def rnsd_vs_binary(request) -> Topology:
 
 
 @pytest.fixture
-def rnsd_vs_binary_tcp(request) -> Topology:
-    """Topology: rnsd TCP server + binary TCP client (reliable links).
-
-    Requires --daemon-binary to be set. Uses TCP instead of UDP to avoid
-    loopback issues that break link establishment.
-    """
-    binary_path = request.config.getoption("--daemon-binary")
-    if not binary_path:
-        pytest.skip("--daemon-binary not set (required for rnsd_vs_binary_tcp fixture)")
-
-    server_port, _ = fresh_pair()
-    return Topology(
-        name="rnsd-vs-binary-tcp",
-        network=NetworkConfig(type="tcp_pair", ports=[server_port]),
-        nodes=[
-            NodeConfig(
-                name="alpha", impl="rnsd",
-                interface="tcp_server", bind=f"127.0.0.1:{server_port}",
-            ),
-            NodeConfig(
-                name="beta", impl="binary",
-                interface="tcp_client", bind="127.0.0.1:0",
-                forward=f"127.0.0.1:{server_port}",
-            ),
-        ],
-    )
-
-
-# ── Topology fixtures — TCP (reliable for local multi-node) ────────────
-
-@pytest.fixture
-def two_rnsd_tcp() -> Topology:
-    """Two rnsd nodes connected via TCP: TCPServer + TCPClient."""
-    server_port, _ = fresh_pair()
-    return Topology(
-        name="two-rnsd-tcp",
-        network=NetworkConfig(type="tcp_pair", ports=[server_port]),
-        nodes=[
-            NodeConfig(
-                name="alpha", impl="rnsd",
-                interface="tcp_server", bind=f"127.0.0.1:{server_port}",
-            ),
-            NodeConfig(
-                name="beta", impl="rnsd",
-                interface="tcp_client", bind="127.0.0.1:0",
-                forward=f"127.0.0.1:{server_port}",
-            ),
-        ],
-    )
-
-
-@pytest.fixture
-def three_rnsd_tcp() -> Topology:
-    """Three rnsd nodes in a TCP line: alpha ↔ beta ↔ gamma.
+def three_node_tcp(request) -> Topology:
+    """Three nodes of --daemon-type in a TCP line: alpha ↔ beta ↔ gamma.
 
     alpha = TCPServer (listens on port A)
     beta  = TCPClient (to alpha) + TCPServer (on port B, for gamma)
     gamma = TCPClient (to beta)
     """
+    impl = _get_daemon_type(request.config)
     pa, pb, _ = fresh_triple()
     return Topology(
-        name="three-rnsd-tcp-line",
+        name=f"three-{impl}-tcp-line",
         network=NetworkConfig(type="tcp_pair", ports=[pa, pb]),
         nodes=[
             NodeConfig(
-                name="alpha", impl="rnsd",
+                name="alpha", impl=impl,
                 interface="tcp_server", bind=f"127.0.0.1:{pa}",
             ),
             NodeConfig(
-                name="beta", impl="rnsd",
+                name="beta", impl=impl,
                 interface="tcp_client+tcp_server",
                 bind=f"127.0.0.1:{pb}",
                 forward=f"127.0.0.1:{pa}",
             ),
             NodeConfig(
-                name="gamma", impl="rnsd",
+                name="gamma", impl=impl,
                 interface="tcp_client", bind="127.0.0.1:0",
                 forward=f"127.0.0.1:{pb}",
             ),
@@ -242,12 +199,45 @@ def three_rnsd_tcp() -> Topology:
     )
 
 
+# ── Cross-impl fixture: reference vs daemon-under-test (--daemon-binary) ──
+
+
+@pytest.fixture
+def reference_vs_under_test(request) -> Topology:
+    """Topology: reference (--daemon-type) TCP server + binary TCP client.
+
+    Requires --daemon-binary to be set. Tests cross-implementation interop.
+    """
+    binary_path = request.config.getoption("--daemon-binary")
+    if not binary_path:
+        pytest.skip("--daemon-binary not set (required for cross-impl tests)")
+
+    ref_type = _get_daemon_type(request.config)
+    server_port, _ = fresh_pair()
+    return Topology(
+        name=f"{ref_type}-vs-binary-tcp",
+        network=NetworkConfig(type="tcp_pair", ports=[server_port]),
+        nodes=[
+            NodeConfig(
+                name="alpha", impl=ref_type,
+                interface="tcp_server", bind=f"127.0.0.1:{server_port}",
+            ),
+            NodeConfig(
+                name="beta", impl="binary",
+                interface="tcp_client", bind="127.0.0.1:0",
+                forward=f"127.0.0.1:{server_port}",
+            ),
+        ],
+    )
+
+
 # ── Harness fixtures ───────────────────────────────────────────────────
 
+
 @pytest.fixture
-async def harness_two_tcp(two_rnsd_tcp: Topology) -> NodeHarness:
-    """Two rnsd nodes over TCP, auto-cleaned."""
-    h = NodeHarness(two_rnsd_tcp)
+async def harness_udp_pair(two_node_udp: Topology) -> NodeHarness:
+    """Two nodes (--daemon-type) over UDP, auto-cleaned."""
+    h = NodeHarness(two_node_udp)
     try:
         await h.start_all()
         yield h
@@ -256,20 +246,9 @@ async def harness_two_tcp(two_rnsd_tcp: Topology) -> NodeHarness:
 
 
 @pytest.fixture
-async def harness_two(two_rnsd: Topology) -> NodeHarness:
-    """Two rnsd nodes, separate UDP with forwarding, auto-cleaned."""
-    h = NodeHarness(two_rnsd)
-    try:
-        await h.start_all()
-        yield h
-    finally:
-        await h.stop_all()
-
-
-@pytest.fixture
-async def harness_two_seeded(two_rnsd: Topology) -> NodeHarness:
-    """Two rnsd nodes with pre-seeded peer tables, auto-cleaned."""
-    h = NodeHarness(two_rnsd)
+async def harness_udp_pair_seeded(two_node_udp: Topology) -> NodeHarness:
+    """Two nodes (--daemon-type) with pre-seeded peer tables, auto-cleaned."""
+    h = NodeHarness(two_node_udp)
     try:
         await h.start_all()
         await h.seed_all()
@@ -279,9 +258,9 @@ async def harness_two_seeded(two_rnsd: Topology) -> NodeHarness:
 
 
 @pytest.fixture
-async def harness_three(three_rnsd: Topology) -> NodeHarness:
-    """Three rnsd nodes in a line, auto-cleaned."""
-    h = NodeHarness(three_rnsd)
+async def harness_tcp_pair(two_node_tcp: Topology) -> NodeHarness:
+    """Two nodes (--daemon-type) over TCP, auto-cleaned."""
+    h = NodeHarness(two_node_tcp)
     try:
         await h.start_all()
         yield h
@@ -290,9 +269,20 @@ async def harness_three(three_rnsd: Topology) -> NodeHarness:
 
 
 @pytest.fixture
-async def harness_three_seeded(three_rnsd: Topology) -> NodeHarness:
-    """Three rnsd nodes with pre-seeded peer tables, auto-cleaned."""
-    h = NodeHarness(three_rnsd)
+async def harness_three_line(three_node_line: Topology) -> NodeHarness:
+    """Three nodes (--daemon-type) in a line, auto-cleaned."""
+    h = NodeHarness(three_node_line)
+    try:
+        await h.start_all()
+        yield h
+    finally:
+        await h.stop_all()
+
+
+@pytest.fixture
+async def harness_three_line_seeded(three_node_line: Topology) -> NodeHarness:
+    """Three nodes (--daemon-type) with pre-seeded peer tables, auto-cleaned."""
+    h = NodeHarness(three_node_line)
     try:
         await h.start_all()
         await h.seed_all()

@@ -84,9 +84,9 @@ class BinaryNode(BaseNode):
             with open(os.path.join(self._tmpdir, "config"), "w") as f:
                 f.write(config)
 
-        # Build command: binary [args] --config configdir
-        # (--config is used by most daemons; positional args vary by implementation)
-        cmd = [self._binary] + self._args + ["--config", self._tmpdir]
+        # Build command: binary [args] --test --config configdir
+        # --test activates RTCP mode; --config provides the config directory
+        cmd = [self._binary] + self._args + ["--test", "--config", self._tmpdir]
 
         # Spawn subprocess
         env = os.environ.copy()
@@ -105,7 +105,7 @@ class BinaryNode(BaseNode):
         # Read ready message
         ready = await self._daemon.transport.recv(timeout=30.0)
         assert ready.get("op") == "ready", f"Expected 'ready', got: {ready}"
-        self._identity_hex = ready["hexhash"]
+        self._identity_hex = ready.get("hexhash") or ready["hash_hex"]
         self._identity_hash = ready["hash_hex"]
         self._pub_key = ready.get("identity_pub_key", "")
         self._full_pub_key = ready.get("full_pub_key", "")
