@@ -371,6 +371,12 @@ def handle_seed_peer(cmd: dict) -> dict:
         from collections import namedtuple
         AE = namedtuple("AnnounceEntry", ["identity", "app_data", "timestamp", "hops", "interface"])
         RNS.Transport.announce_table[target] = AE(target, b"", now, 1, iface)
+    # Cache identity from public key so RNS.Identity.recall works for link establishment
+    if "pub_key" in cmd:
+        pub_bytes = bytes.fromhex(cmd["pub_key"])
+        if len(pub_bytes) == 64:  # Full 64-byte key
+            id_trunc = RNS.Identity.truncated_hash(pub_bytes)
+            RNS.Identity.known_destinations[id_trunc] = [now, 0, pub_bytes, b"", 0]
     return {"op": "seed_peer", "status": "ok", "target": cmd["target"],
             "has_path": bool(iface), "endpoint": cmd.get("endpoint", "")}
 
@@ -393,20 +399,24 @@ def main() -> None:
     identity = RNS.Identity()
     raw_pub = identity.get_public_key()
     ed25519_pub = raw_pub[32:].hex() if len(raw_pub) > 32 else raw_pub.hex()
+    full_pub_hex = raw_pub.hex()
 
     send({"op": "ready", "hexhash": identity.hexhash,
-           "hash_hex": identity.hash.hex(), "identity_pub_key": ed25519_pub})
+           "hash_hex": identity.hash.hex(), "identity_pub_key": ed25519_pub,
+           "full_pub_key": full_pub_hex})
 
     dest: RNS.Destination | None = None
     received: list[bytes] = []
     received_resources: list[bytes] = []
     links: list[RNS.Link] = []
 
-    def packet_cb(msg):
+    def packet_cb(*args):
+        msg = args[-1]  # Link: (link, packet), Dest: (packet)
         received.append(bytes(msg.data))
 
     def link_cb(link):
         links.append(link)
+        link.set_packet_callback(packet_cb)
         link.set_resource_callback(resource_cb)
 
     def resource_cb(resource):
@@ -457,24 +467,63 @@ def main() -> None:
                 send({"op": "announce_table_size", "count": len(RNS.Transport.announce_table)})
 
             elif op == "initiate_link":
-                if dest is None:
-                    send({"op": "initiate_link", "status": "error", "error": "not announced"})
-                else:
-                    target = bytes.fromhex(cmd["target"])
-                    link = RNS.Link(dest, target)
-                    link.identify(cmd.get("link_name", "test_link"))
-                    send({"op": "initiate_link", "status": "ok",
-                           "link_active": link.status == RNS.Link.ACTIVE})
+                try:
+                    if dest is None:
+                        send({"op": "initiate_link", "status": "error", "error": "not announced"})
+                    else:
+                        target = bytes.fromhex(cmd["target"])
+                        # Create remote identity — try recall first, then from pub_key
+                        remote_id = RNS.Identity.recall(target)
+                        if remote_id is None and "pub_key" in cmd:
+                            pub_bytes = bytes.fromhex(cmd["pub_key"])
+                            if len(pub_bytes) == 64:
+                                remote_id = RNS.Identity(create_keys=False)
+                                remote_id.load_public_key(pub_bytes)
+                        if remote_id is None:
+                            send({"op": "initiate_link", "status": "error",
+                                   "error": "unknown identity"})
+                        else:
+                            remote_dest = RNS.Destination(remote_id,
+                                RNS.Destination.OUT, RNS.Destination.SINGLE,
+                                cmd.get("app_name", "link_req"))
+                            link = RNS.Link(remote_dest)
+                            link.identify(cmd.get("link_name", "test_link"))
+                            # Poll until active with timeout
+                            import time
+                            deadline = time.monotonic() + cmd.get("timeout", 30.0)
+                            active = False
+                            while time.monotonic() < deadline:
+                                if link.status == RNS.Link.ACTIVE:
+                                    active = True
+                                    break
+                                time.sleep(0.1)
+                            links.append(link)
+                            link.set_packet_callback(packet_cb)
+                            link.set_resource_callback(resource_cb)
+                            send({"op": "initiate_link", "status": "ok",
+                                   "link_active": active,
+                                   "link_hash": link.hash.hex() if hasattr(link, 'hash') else ""})
+                except Exception as e:
+                    with open("/tmp/hermes_crash.log", "a") as logf:
+                        import traceback
+                        traceback.print_exc(file=logf)
+                    send({"op": "initiate_link", "status": "error",
+                           "error": f"exception: {e}"})
 
             elif op == "send_over_link":
                 if not links:
                     send({"op": "send_over_link", "status": "error", "error": "no links"})
                 else:
                     data = bytes.fromhex(cmd["data_hex"])
-                    pkt = RNS.Packet(links[-1], data)
+                    l = links[-1]
+                    pkt = RNS.Packet(l, data)
                     pkt.pack()
-                    pkt.send()
-                    send({"op": "send_over_link", "status": "sent"})
+                    result = pkt.send()
+                    if result is False:
+                        send({"op": "send_over_link", "status": "error",
+                               "error": "send returned False"})
+                    else:
+                        send({"op": "send_over_link", "status": "sent"})
 
             elif op == "send_data":
                 if dest is None:

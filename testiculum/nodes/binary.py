@@ -37,11 +37,15 @@ class BinaryNode(BaseNode):
         binary: str,
         args: list[str] | None = None,
         udp_port: int = 0,
+        interface: str = "udp",
+        forward_port: int | None = None,
     ):
         super().__init__(name)
         self._binary = binary
         self._args = args or []
         self._udp_port = udp_port
+        self._interface = interface
+        self._forward_port = forward_port
         self._process: asyncio.subprocess.Process | None = None
         self._daemon: DaemonNode | None = None
         self._tmpdir: str | None = None
@@ -58,6 +62,27 @@ class BinaryNode(BaseNode):
     async def start(self) -> None:
         # Create temp config dir
         self._tmpdir = tempfile.mkdtemp(prefix=f"binary-{self.name}-")
+
+        # Write RNS config if TCP
+        if self._interface == "tcp_client" and self._forward_port:
+            config = (
+                "[logging]\n"
+                "loglevel = 3\n"
+                "\n"
+                "[reticulum]\n"
+                "shared_instance = no\n"
+                "enable_transport = Yes\n"
+                "\n"
+                "[interfaces]\n"
+                "  [[TCPClientInterface]]\n"
+                "    type = TCPClientInterface\n"
+                "    enabled = yes\n"
+                f"    target_host = 127.0.0.1\n"
+                f"    target_port = {self._forward_port}\n"
+            )
+            os.makedirs(self._tmpdir, exist_ok=True)
+            with open(os.path.join(self._tmpdir, "config"), "w") as f:
+                f.write(config)
 
         # Build command: binary [args] --config configdir
         # (--config is used by most daemons; positional args vary by implementation)
@@ -83,6 +108,7 @@ class BinaryNode(BaseNode):
         self._identity_hex = ready["hexhash"]
         self._identity_hash = ready["hash_hex"]
         self._pub_key = ready.get("identity_pub_key", "")
+        self._full_pub_key = ready.get("full_pub_key", "")
 
         logger.info(
             "binary [%s] ready: binary=%s identity=%s",
@@ -185,9 +211,15 @@ def create_binary_node(name: str, config, **kwargs) -> BinaryNode:
     binary_path = kwargs.get("binary", _binary_config.PATH)
     binary_args = kwargs.get("args", _binary_config.ARGS)
     udp_port = int(config.bind.rsplit(":", 1)[1]) if config.bind and ":" in config.bind else 0
+    forward_port = None
+    if config.forward:
+        _, fwd_port = config.forward.rsplit(":", 1)
+        forward_port = int(fwd_port)
     return BinaryNode(
         name=name or config.name,
         binary=binary_path,
         args=binary_args,
         udp_port=udp_port,
+        interface=config.interface,
+        forward_port=forward_port,
     )

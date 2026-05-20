@@ -154,6 +154,35 @@ def rnsd_vs_binary(request) -> Topology:
     )
 
 
+@pytest.fixture
+def rnsd_vs_binary_tcp(request) -> Topology:
+    """Topology: rnsd TCP server + binary TCP client (reliable links).
+
+    Requires --daemon-binary to be set. Uses TCP instead of UDP to avoid
+    loopback issues that break link establishment.
+    """
+    binary_path = request.config.getoption("--daemon-binary")
+    if not binary_path:
+        pytest.skip("--daemon-binary not set (required for rnsd_vs_binary_tcp fixture)")
+
+    server_port, _ = fresh_pair()
+    return Topology(
+        name="rnsd-vs-binary-tcp",
+        network=NetworkConfig(type="tcp_pair", ports=[server_port]),
+        nodes=[
+            NodeConfig(
+                name="alpha", impl="rnsd",
+                interface="tcp_server", bind=f"127.0.0.1:{server_port}",
+            ),
+            NodeConfig(
+                name="beta", impl="binary",
+                interface="tcp_client", bind="127.0.0.1:0",
+                forward=f"127.0.0.1:{server_port}",
+            ),
+        ],
+    )
+
+
 # ── Topology fixtures — TCP (reliable for local multi-node) ────────────
 
 @pytest.fixture

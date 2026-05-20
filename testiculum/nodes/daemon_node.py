@@ -43,12 +43,17 @@ class DaemonNode(BaseNode):
         self._transport = transport
         self._config_writer = config_writer
         self._dest_hash_val: str | None = None
+        self._identity_hex = ""
+        self._identity_hash = ""
+        self._pub_key: str | None = None
+        self._full_pub_key: str = ""
 
         # Allow pre-populated identity (for tests / Docker nodes that parse identity before creating)
         if identity_data:
             self._identity_hex = identity_data.get("hexhash", "")
             self._identity_hash = identity_data.get("hash_hex", "")
             self._pub_key = identity_data.get("identity_pub_key", "")
+            self._full_pub_key = identity_data.get("full_pub_key", "")
 
     # ── Transport access ──────────────────────────────────────────────────
 
@@ -84,6 +89,7 @@ class DaemonNode(BaseNode):
             self._identity_hex = ready.get("hexhash", self._identity_hex or "")
             self._identity_hash = ready.get("hash_hex", self._identity_hash or "")
             self._pub_key = ready.get("identity_pub_key", self._pub_key or "")
+            self._full_pub_key = ready.get("full_pub_key", "")
         elif op == "identity":
             # Daemon sent identity instead of ready — also acceptable
             self._identity_hex = ready.get("hexhash", self._identity_hex or "")
@@ -121,12 +127,16 @@ class DaemonNode(BaseNode):
             self._dest_hash_val = resp.get("dest_hash")
         return resp
 
-    async def seed_peer(self, peer: BaseNode) -> dict:
-        return await self._transport.send_recv({
+    async def seed_peer(self, peer) -> dict:
+        cmd = {
             "op": "seed_peer",
             "target": peer.identity_hex,
             "endpoint": peer.endpoint,
-        })
+        }
+        pub = getattr(peer, "full_pub_key", None) or peer.pub_key
+        if pub:
+            cmd["pub_key"] = pub
+        return await self._transport.send_recv(cmd)
 
     async def peer_count(self) -> int:
         resp = await self._transport.send_recv({"op": "peer_count"})
@@ -142,10 +152,11 @@ class DaemonNode(BaseNode):
         })
         return resp.get("result", False)
 
-    async def initiate_link(self, target_hex: str) -> dict:
-        return await self._transport.send_recv({
-            "op": "initiate_link", "target": target_hex,
-        })
+    async def initiate_link(self, target_hex: str, pub_key_hex: str = "", app_name: str = "test") -> dict:
+        cmd = {"op": "initiate_link", "target": target_hex, "app_name": app_name}
+        if pub_key_hex:
+            cmd["pub_key"] = pub_key_hex
+        return await self._transport.send_recv(cmd, timeout=120.0)
 
     async def send_over_link(self, data_hex: str) -> dict:
         return await self._transport.send_recv({

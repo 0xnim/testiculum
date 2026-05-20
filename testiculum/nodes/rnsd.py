@@ -176,6 +176,7 @@ class RnsNode(BaseNode):
         self._identity_hex = ready["hexhash"]
         self._identity_hash = ready["hash_hex"]
         self._pub_key = ready["identity_pub_key"]
+        self._full_pub_key = ready.get("full_pub_key", "")
 
         logger.info(
             "rnsd [%s] ready: identity=%s port=%d",

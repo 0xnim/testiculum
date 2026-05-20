@@ -49,10 +49,12 @@ class BaseNode(abc.ABC):
         return bytes.fromhex(self.identity_hex)
 
     @property
-    def pub_key(self) -> str:
-        """64-char hex string (32-byte Ed25519 public key)."""
-        assert self._pub_key, f"Node '{self.name}' not started yet"
+    def pub_key(self) -> str | None:
         return self._pub_key
+
+    @property
+    def full_pub_key(self) -> str:
+        return getattr(self, "_full_pub_key", "")
 
     # ── Network ──────────────────────────────────────────────────────────
 
