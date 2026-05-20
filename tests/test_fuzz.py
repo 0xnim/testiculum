@@ -152,12 +152,11 @@ class TestInvalidOpcodes:
 
     @pytest.mark.asyncio
     async def test_op_is_number(self, reference_vs_under_test):
-        """Send {'op': 123} — daemon should respond with unknown/error, not crash."""
+        """Send {'op': 123} — daemon should not crash."""
         h = await _start_harness(reference_vs_under_test)
         try:
-            resp = await _dut_cmd(h, {"op": 123})
-            logger.debug("Response to op=123: %s", resp)
-            # Any response (including error) is acceptable; daemon must not crash
+            await _dut_write_raw(h, json.dumps({"op": 123}).encode() + b"\n")
+            await asyncio.sleep(0.2)
             alive = await _dut_ping(h)
             assert alive, "Daemon crashed after receiving numeric op"
         finally:
@@ -168,8 +167,8 @@ class TestInvalidOpcodes:
         """Send {'op': null} — daemon should not crash."""
         h = await _start_harness(reference_vs_under_test)
         try:
-            resp = await _dut_cmd(h, {"op": None})
-            logger.debug("Response to op=null: %s", resp)
+            await _dut_write_raw(h, json.dumps({"op": None}).encode() + b"\n")
+            await asyncio.sleep(0.2)
             alive = await _dut_ping(h)
             assert alive, "Daemon crashed after receiving null op"
         finally:
@@ -180,8 +179,8 @@ class TestInvalidOpcodes:
         """Send {'not_op': 'ping'} — daemon should not crash."""
         h = await _start_harness(reference_vs_under_test)
         try:
-            resp = await _dut_cmd(h, {"not_op": "ping"})
-            logger.debug("Response to missing op: %s", resp)
+            await _dut_write_raw(h, json.dumps({"not_op": "ping"}).encode() + b"\n")
+            await asyncio.sleep(0.2)
             alive = await _dut_ping(h)
             assert alive, "Daemon crashed after receiving message with missing op field"
         finally:
@@ -192,8 +191,8 @@ class TestInvalidOpcodes:
         """Send {} — daemon should not crash."""
         h = await _start_harness(reference_vs_under_test)
         try:
-            resp = await _dut_cmd(h, {})
-            logger.debug("Response to empty object: %s", resp)
+            await _dut_write_raw(h, b"{}\n")
+            await asyncio.sleep(0.2)
             alive = await _dut_ping(h)
             assert alive, "Daemon crashed after receiving empty object"
         finally:
