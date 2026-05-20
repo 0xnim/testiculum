@@ -800,11 +800,11 @@ class TestWireFormat:
 
 
 class TestResourceTransfer:
-    """Resource advertisement and transfer via RTCP."""
+    """Resource advertisement and transfer via RTCP over a link."""
 
     @pytest.mark.asyncio
-    async def test_send_resource(self, rnsd_vs_binary):
-        """DUT: send_resource succeeds (if supported)."""
+    async def test_send_small_resource(self, rnsd_vs_binary):
+        """DUT sends small resource → rnsd receives it intact."""
         h = NodeHarness(rnsd_vs_binary)
         try:
             await h.start_all()
@@ -812,20 +812,147 @@ class TestResourceTransfer:
             dut = _dut(h)
             rnsd = h["alpha"]
 
-            await dut.announce("res_test")
-            await rnsd.announce("res_test")
+            await dut.announce("rsc")
+            await rnsd.announce("rsc")
+            await asyncio.sleep(3)
 
-            small_data = "68656c6c6f207265736f75726365"  # "hello resource"
+            link = await dut.initiate_link(rnsd.identity_hex)
+            if link.get("status") != "ok" or not link.get("link_active"):
+                pytest.skip("link not active")
 
+            data_hex = "68656c6c6f207265736f75726365"
             resp = await _dut_cmd(h, {
-                "op": "send_resource",
-                "data_hex": small_data,
+                "op": "send_resource", "data_hex": data_hex,
             })
-            if resp.get("op") == "unknown" or \
-               (resp.get("status") == "error" and "not supported" in resp.get("error", "")):
+            if resp.get("op") == "unknown":
                 pytest.skip("send_resource not supported")
-            assert resp.get("status") in ("ok", "error", "sent"), \
-                f"unexpected: {resp}"
+            assert resp.get("status") == "sent", f"send failed: {resp}"
+            assert resp.get("resource_hash", ""), "no resource hash"
+
+            await asyncio.sleep(3)
+            rnsd_resp = await rnsd._daemon.transport.send_recv(
+                {"op": "recv_resource_poll"}
+            )
+            msgs = rnsd_resp.get("resources", [])
+            assert len(msgs) > 0, "rnsd received no resources"
+            assert data_hex in msgs, \
+                f"resource data mismatch: sent={data_hex} received={msgs}"
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_receive_resource_from_rnsd(self, rnsd_vs_binary):
+        """rnsd sends resource → DUT receives it intact."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            await h.seed_all()
+            dut = _dut(h)
+            rnsd = h["alpha"]
+
+            await rnsd.announce("rsc2")
+            await dut.announce("rsc2")
+            await asyncio.sleep(3)
+
+            link = await rnsd.initiate_link(dut.identity_hex)
+            if link.get("status") != "ok" or not link.get("link_active"):
+                pytest.skip("link not active")
+
+            data_hex = "776f726c64207265736f75726365"
+            resp = await rnsd._daemon.transport.send_recv({
+                "op": "send_resource", "data_hex": data_hex,
+            })
+            if resp.get("op") == "unknown":
+                pytest.skip("send_resource not supported")
+            assert resp.get("status") == "sent", f"send failed: {resp}"
+
+            await asyncio.sleep(3)
+            dut_resp = await _dut_cmd(h, {"op": "recv_resource_poll"})
+            msgs = dut_resp.get("resources", [])
+            assert len(msgs) > 0, "DUT received no resources"
+            assert data_hex in msgs, \
+                f"resource data mismatch: sent={data_hex} received={msgs}"
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_resource_larger_than_packet(self, rnsd_vs_binary):
+        """512-byte resource transfers correctly over link."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            await h.seed_all()
+            dut = _dut(h)
+            rnsd = h["alpha"]
+
+            await dut.announce("rsc3")
+            await rnsd.announce("rsc3")
+            await asyncio.sleep(3)
+
+            link = await dut.initiate_link(rnsd.identity_hex)
+            if link.get("status") != "ok" or not link.get("link_active"):
+                pytest.skip("link not active")
+
+            data_hex = "".join(f"{i:02x}" for i in range(512))
+            resp = await _dut_cmd(h, {
+                "op": "send_resource", "data_hex": data_hex,
+            })
+            if resp.get("op") == "unknown":
+                pytest.skip("send_resource not supported")
+            assert resp.get("status") == "sent", f"send failed: {resp}"
+
+            await asyncio.sleep(5)
+            rnsd_resp = await rnsd._daemon.transport.send_recv(
+                {"op": "recv_resource_poll"}
+            )
+            msgs = rnsd_resp.get("resources", [])
+            assert len(msgs) > 0, "rnsd received no resources"
+            assert data_hex in msgs, \
+                f"large resource mismatch: len sent={len(data_hex)//2} bytes"
+        finally:
+            await h.stop_all()
+
+    @pytest.mark.asyncio
+    async def test_resource_bidirectional(self, rnsd_vs_binary):
+        """Both sides send resources — both received."""
+        h = NodeHarness(rnsd_vs_binary)
+        try:
+            await h.start_all()
+            await h.seed_all()
+            dut = _dut(h)
+            rnsd = h["alpha"]
+
+            await dut.announce("rsc4")
+            await rnsd.announce("rsc4")
+            await asyncio.sleep(3)
+
+            link = await dut.initiate_link(rnsd.identity_hex)
+            if link.get("status") != "ok" or not link.get("link_active"):
+                pytest.skip("link not active")
+
+            data_dut = "444554"  # "DUT"
+            data_ref = "524546"  # "REF"
+            resp = await _dut_cmd(h, {
+                "op": "send_resource", "data_hex": data_dut,
+            })
+            if resp.get("op") == "unknown":
+                pytest.skip("send_resource not supported")
+            assert resp.get("status") == "sent"
+
+            resp2 = await rnsd._daemon.transport.send_recv({
+                "op": "send_resource", "data_hex": data_ref,
+            })
+            assert resp2.get("status") == "sent"
+
+            await asyncio.sleep(5)
+            rnsd_poll = await rnsd._daemon.transport.send_recv(
+                {"op": "recv_resource_poll"}
+            )
+            rnsd_msgs = rnsd_poll.get("resources", [])
+            dut_poll = await _dut_cmd(h, {"op": "recv_resource_poll"})
+            dut_msgs = dut_poll.get("resources", [])
+            assert data_dut in rnsd_msgs, "rnsd should have DUT's resource"
+            assert data_ref in dut_msgs, "DUT should have rnsd's resource"
         finally:
             await h.stop_all()
 

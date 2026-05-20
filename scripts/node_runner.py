@@ -399,6 +399,7 @@ def main() -> None:
 
     dest: RNS.Destination | None = None
     received: list[bytes] = []
+    received_resources: list[bytes] = []
     links: list[RNS.Link] = []
 
     def packet_cb(msg):
@@ -406,6 +407,10 @@ def main() -> None:
 
     def link_cb(link):
         links.append(link)
+        link.set_resource_callback(resource_cb)
+
+    def resource_cb(resource):
+        received_resources.append(bytes(resource.data))
 
     poll = select.poll()
     poll.register(sys.stdin, select.POLLIN)
@@ -689,6 +694,27 @@ def main() -> None:
                 data = bytes.fromhex(cmd.get("data_hex", ""))
                 ph = hashlib.sha256(data).digest()[:16]
                 send({"op": "resource_part_hash", "part_hash_hex": ph.hex()})
+
+            # ── Resource transfer opcodes ──
+            elif op == "send_resource":
+                if not links:
+                    send({"op": "send_resource", "status": "error",
+                           "error": "no links available"})
+                else:
+                    data = bytes.fromhex(cmd.get("data_hex", ""))
+                    try:
+                        r = RNS.Resource(data, links[-1])
+                        send({"op": "send_resource", "status": "sent",
+                               "resource_hash": r.hash.hex() if r.hash else ""})
+                    except Exception as e:
+                        send({"op": "send_resource", "status": "error",
+                               "error": str(e)})
+
+            elif op == "recv_resource_poll":
+                resources = list(received_resources)
+                received_resources.clear()
+                send({"op": "recv_resource_poll",
+                       "resources": [r.hex() for r in resources]})
 
             # ── HKDF opcodes ──
             elif op == "hkdf_extract":
