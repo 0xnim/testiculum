@@ -131,25 +131,29 @@ def three_rnsd() -> Topology:
 
 @pytest.fixture
 def rnsd_vs_binary(request) -> Topology:
-    """Topology: rnsd (alpha) + daemon-under-test (beta).
+    """Topology: rnsd TCP server + binary TCP client (reliable links).
 
-    Requires --daemon-binary to be set. The binary node registers as
-    impl='binary' and speaks RTCP over stdin/stdout.
-
-    Run with:
-        uv run pytest --daemon-binary=./my-daemon tests/test_interop_rnsd_vs_binary.py -v
+    Requires --daemon-binary to be set. Uses TCP to avoid UDP loopback
+    issues that break link establishment.
     """
     binary_path = request.config.getoption("--daemon-binary")
     if not binary_path:
         pytest.skip("--daemon-binary not set (required for rnsd_vs_binary fixture)")
 
-    pa, pb = fresh_pair()
+    server_port, _ = fresh_pair()
     return Topology(
-        name="rnsd-vs-binary",
-        network=NetworkConfig(type="udp_pair", ports=[pa, pb]),
+        name="rnsd-vs-binary-tcp",
+        network=NetworkConfig(type="tcp_pair", ports=[server_port]),
         nodes=[
-            NodeConfig(name="alpha", impl="rnsd", bind=f"127.0.0.1:{pa}", forward=f"127.0.0.1:{pb}"),
-            NodeConfig(name="beta", impl="binary", bind=f"127.0.0.1:{pb}", forward=f"127.0.0.1:{pa}"),
+            NodeConfig(
+                name="alpha", impl="rnsd",
+                interface="tcp_server", bind=f"127.0.0.1:{server_port}",
+            ),
+            NodeConfig(
+                name="beta", impl="binary",
+                interface="tcp_client", bind="127.0.0.1:0",
+                forward=f"127.0.0.1:{server_port}",
+            ),
         ],
     )
 
