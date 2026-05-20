@@ -417,10 +417,16 @@ def main() -> None:
     def link_cb(link):
         links.append(link)
         link.set_packet_callback(packet_cb)
-        link.set_resource_callback(resource_cb)
+        link.set_resource_callback(lambda r: True)
+        link.set_resource_concluded_callback(resource_cb)
+        link.resource_strategy = RNS.Link.ACCEPT_ALL
 
     def resource_cb(resource):
-        received_resources.append(bytes(resource.data))
+        try:
+            received_resources.append(bytes(resource.data))
+        except Exception as e:
+            import sys
+            print(f"RESOURCE_CB ERROR: {e}", file=sys.stderr, flush=True)
 
     poll = select.poll()
     poll.register(sys.stdin, select.POLLIN)
@@ -499,7 +505,9 @@ def main() -> None:
                                 time.sleep(0.1)
                             links.append(link)
                             link.set_packet_callback(packet_cb)
-                            link.set_resource_callback(resource_cb)
+                            link.set_resource_callback(lambda r: True)
+                            link.set_resource_concluded_callback(resource_cb)
+                            link.resource_strategy = RNS.Link.ACCEPT_ALL
                             send({"op": "initiate_link", "status": "ok",
                                    "link_active": active,
                                    "link_hash": link.hash.hex() if hasattr(link, 'hash') else ""})

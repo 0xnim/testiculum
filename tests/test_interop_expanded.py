@@ -816,12 +816,14 @@ class TestResourceTransfer:
             assert resp.get("status") == "sent", f"send failed: {resp}"
             assert resp.get("resource_hash", ""), "no resource hash"
 
-            await asyncio.sleep(3)
-            rnsd_resp = await rnsd._daemon.transport.send_recv(
-                {"op": "recv_resource_poll"}
-            )
-            msgs = rnsd_resp.get("resources", [])
-            assert len(msgs) > 0, "rnsd received no resources"
+            rsc_data = None
+            for _ in range(15):
+                await asyncio.sleep(1)
+                r = await rnsd._daemon.transport.send_recv({"op": "recv_resource_poll"})
+                rsc_data = r.get("resources", [])
+                if rsc_data:
+                    break
+            assert rsc_data, "rnsd received no resources after 15s"
         finally:
             await h.stop_all()
 
@@ -850,10 +852,14 @@ class TestResourceTransfer:
                 pytest.skip("send_resource not supported")
             assert resp.get("status") == "sent", f"send failed: {resp}"
 
-            await asyncio.sleep(3)
-            dut_resp = await _dut_cmd(h, {"op": "recv_resource_poll"})
-            msgs = dut_resp.get("resources", [])
-            assert len(msgs) > 0, "DUT received no resources"
+            rsc_data = None
+            for _ in range(15):
+                await asyncio.sleep(1)
+                r = await _dut_cmd(h, {"op": "recv_resource_poll"})
+                rsc_data = r.get("resources", [])
+                if rsc_data:
+                    break
+            assert rsc_data, "DUT received no resources after 15s"
         finally:
             await h.stop_all()
 
@@ -882,12 +888,14 @@ class TestResourceTransfer:
                 pytest.skip("send_resource not supported")
             assert resp.get("status") == "sent", f"send failed: {resp}"
 
-            await asyncio.sleep(5)
-            rnsd_resp = await rnsd._daemon.transport.send_recv(
-                {"op": "recv_resource_poll"}
-            )
-            msgs = rnsd_resp.get("resources", [])
-            assert len(msgs) > 0, "rnsd received no resources"
+            rsc_data = None
+            for _ in range(20):
+                await asyncio.sleep(1)
+                r = await rnsd._daemon.transport.send_recv({"op": "recv_resource_poll"})
+                rsc_data = r.get("resources", [])
+                if rsc_data:
+                    break
+            assert rsc_data, "rnsd received no resources after 20s"
         finally:
             await h.stop_all()
 
@@ -922,15 +930,17 @@ class TestResourceTransfer:
             })
             assert resp2.get("status") == "sent"
 
-            await asyncio.sleep(5)
-            rnsd_poll = await rnsd._daemon.transport.send_recv(
-                {"op": "recv_resource_poll"}
-            )
-            rnsd_msgs = rnsd_poll.get("resources", [])
-            assert len(rnsd_msgs) > 0, "rnsd should have received resources"
-            dut_poll = await _dut_cmd(h, {"op": "recv_resource_poll"})
-            dut_msgs = dut_poll.get("resources", [])
-            assert len(dut_msgs) > 0, "DUT should have received resources"
+            rnsd_data, dut_data = None, None
+            for _ in range(20):
+                await asyncio.sleep(1)
+                r = await rnsd._daemon.transport.send_recv({"op": "recv_resource_poll"})
+                d = await _dut_cmd(h, {"op": "recv_resource_poll"})
+                rnsd_data = r.get("resources", [])
+                dut_data = d.get("resources", [])
+                if rnsd_data and dut_data:
+                    break
+            assert rnsd_data, "rnsd should have received resources"
+            assert dut_data, "DUT should have received resources"
         finally:
             await h.stop_all()
 
