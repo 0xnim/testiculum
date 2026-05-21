@@ -201,6 +201,12 @@ class RnsNode(BaseNode):
         ready = await self._daemon.transport.recv(timeout=30.0)
         assert ready.get("op") == "ready", f"Expected ready, got: {ready}"
 
+        # Pass identity to DaemonNode so its identity_hex/full_pub_key work
+        self._daemon._identity_hex = ready["hexhash"]
+        self._daemon._identity_hash = ready["hash_hex"]
+        self._daemon._pub_key = ready.get("identity_pub_key", "")
+        self._daemon._full_pub_key = ready.get("full_pub_key", "")
+
         self._identity_hex = ready["hexhash"]
         self._identity_hash = ready["hash_hex"]
         self._pub_key = ready["identity_pub_key"]

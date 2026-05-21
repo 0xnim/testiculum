@@ -276,7 +276,7 @@ def _kiss_encode(data: bytes) -> bytes:
 
 def _kiss_decode(pkt: bytes) -> bytes:
     """Decode KISS frame, removing FEND markers and unescaping."""
-    if not pkt or pkt[1] != _KISS_FEND or pkt[-1] != _KISS_FEND:
+    if len(pkt) < 3 or pkt[1] != _KISS_FEND or pkt[-1] != _KISS_FEND:
         raise ValueError("Invalid KISS frame")
     inner = pkt[2:-1]
     result = bytearray()
@@ -543,10 +543,13 @@ def main() -> None:
                 if dest is None:
                     send({"op": "send_data", "status": "error", "error": "not announced"})
                 else:
-                    data = bytes.fromhex(cmd["data_hex"])
-                    pkt = RNS.Packet(dest, data)
-                    pkt.send()
-                    send({"op": "send_data", "status": "sent"})
+                    try:
+                        data = bytes.fromhex(cmd["data_hex"])
+                        pkt = RNS.Packet(dest, data)
+                        pkt.send()
+                        send({"op": "send_data", "status": "sent"})
+                    except Exception as e:
+                        send({"op": "send_data", "status": "error", "error": str(e)})
 
             elif op == "link_count":
                 send({"op": "link_count", "count": len(links)})
@@ -613,18 +616,10 @@ def main() -> None:
                 data = bytes.fromhex(cmd.get("data_hex", ""))
                 sig = bytes.fromhex(cmd.get("signature", ""))
                 pk = bytes.fromhex(cmd.get("public_key", ""))
-                # If only Ed25519 key (32 bytes), pad with X25519 from the signer
-                # Get the signer's full key if available
-                if len(pk) == 32:
-                    # Ed25519-only key; need to extend to full 64-byte pubkey
-                    # RNS Identity stores both: X25519(32) + Ed25519(32)
-                    # If the caller only has the Ed25519 half, we need to reconstruct.
-                    # For now, try loading and if it fails, error.
-                    pass
                 vid = RNS.Identity()
                 try:
                     vid.load_public_key(pk)
-                    valid = vid.verify(sig, data)
+                    valid = vid.validate(sig, data)
                 except Exception:
                     valid = False
                 send({"op": "verify", "valid": valid})
@@ -717,14 +712,21 @@ def main() -> None:
             # ── X25519 opcodes ──
             elif op == "x25519_generate":
                 seed = bytes.fromhex(cmd.get("seed_hex", ""))
-                id_from_seed = RNS.Identity()
-                id_from_seed.load_private_key(seed)
-                pk = id_from_seed.get_public_key()
-                x25519_pub = pk[:32].hex()
-                ed25519_priv = id_from_seed.get_private_key()[:32]
-                send({"op": "x25519_generate", "status": "ok",
-                       "public_key": x25519_pub,
-                       "private_key": ed25519_priv.hex()})
+                if len(seed) != 32:
+                    send({"op": "x25519_generate", "status": "error",
+                           "error": f"seed must be 32 bytes, got {len(seed)}"})
+                else:
+                    try:
+                        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+                        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+                        priv = X25519PrivateKey.from_private_bytes(seed)
+                        pub = priv.public_key()
+                        pub_bytes = pub.public_bytes(Encoding.Raw, PublicFormat.Raw)
+                        send({"op": "x25519_generate", "status": "ok",
+                               "public_key": pub_bytes.hex(),
+                               "private_key": seed.hex()})
+                    except Exception as e:
+                        send({"op": "x25519_generate", "status": "error", "error": str(e)})
 
             # ── Ratchet opcodes ──
             elif op == "ratchet_derive":

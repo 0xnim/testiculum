@@ -63,8 +63,30 @@ class BinaryNode(BaseNode):
         # Create temp config dir
         self._tmpdir = tempfile.mkdtemp(prefix=f"binary-{self.name}-")
 
-        # Write RNS config if TCP
-        if self._interface == "tcp_client" and self._forward_port:
+        # Write RNS config
+        if self._interface == "udp":
+            forward = self._forward_port or self._udp_port
+            config = (
+                "[logging]\n"
+                "loglevel = 3\n"
+                "\n"
+                "[reticulum]\n"
+                "shared_instance = no\n"
+                "enable_transport = Yes\n"
+                "\n"
+                "[interfaces]\n"
+                "  [[UDPInterface]]\n"
+                "    type = UDPInterface\n"
+                "    enabled = yes\n"
+                f"    listen_port = {self._udp_port}\n"
+                "    listen_ip = 127.0.0.1\n"
+                f"    forward_port = {forward}\n"
+                "    forward_ip = 127.0.0.1\n"
+            )
+            os.makedirs(self._tmpdir, exist_ok=True)
+            with open(os.path.join(self._tmpdir, "config"), "w") as f:
+                f.write(config)
+        elif self._interface == "tcp_client" and self._forward_port:
             config = (
                 "[logging]\n"
                 "loglevel = 3\n"
@@ -84,9 +106,14 @@ class BinaryNode(BaseNode):
             with open(os.path.join(self._tmpdir, "config"), "w") as f:
                 f.write(config)
 
-        # Build command: binary [args] --test --config configdir
-        # --test activates RTCP mode; --config provides the config directory
-        cmd = [self._binary] + self._args + ["--test", "--config", self._tmpdir]
+        # Build command: binary [args] --config configdir
+        # --test/-test flag should come from args (daemon-args CLI option),
+        # but we add it automatically if not present
+        has_test = any(a in self._args for a in ("--test", "-test"))
+        cmd = [self._binary] + self._args
+        if not has_test:
+            cmd.append("--test")
+        cmd += ["--config", self._tmpdir]
 
         # Spawn subprocess
         env = os.environ.copy()

@@ -79,6 +79,7 @@ def pytest_configure(config):
 # ── Port allocator ─────────────────────────────────────────────────────
 
 _next_base = 24000
+_single_base = 25000  # separate range for single-node primitive tests
 
 
 def fresh_pair() -> tuple[int, int]:
@@ -100,10 +101,25 @@ def fresh_triple() -> tuple[int, int, int]:
     return a, b, c
 
 
+def fresh_single() -> int:
+    """Return a single port for standalone-node tests."""
+    global _single_base
+    port = _single_base
+    _single_base += 10
+    return port
+
+
 # ── Topology fixtures — generic daemon pairs ──────────────────────────
 
 
 def _get_daemon_type(config) -> str:
+    """Return the daemon type for topology fixtures.
+
+    If --daemon-binary is set, use "binary" (the dynamically registered
+    plugin type). Otherwise use --daemon-type (default: "rnsd").
+    """
+    if config.getoption("--daemon-binary"):
+        return "binary"
     return config.getoption("--daemon-type", "rnsd")
 
 
@@ -289,3 +305,38 @@ async def harness_three_line_seeded(three_node_line: Topology) -> NodeHarness:
         yield h
     finally:
         await h.stop_all()
+
+
+@pytest.fixture
+async def rnsd_node(request):
+    """Single reference node for primitive protocol/framing tests.
+
+    Uses --daemon-type (default: rnsd) or --daemon-binary if set.
+    No network topology — just a standalone daemon for testing
+    packet/framing/crypto primitives.
+
+    Yields the underlying DaemonNode which exposes all protocol methods.
+    """
+    from testiculum import plugin_registry
+    from testiculum.topology import NodeConfig, NetworkConfig
+
+    binary_path = request.config.getoption("--daemon-binary")
+    if binary_path:
+        impl = "binary"
+    else:
+        impl = _get_daemon_type(request.config)
+
+    port = fresh_single()
+    cfg = NodeConfig(
+        name="ref", impl=impl,
+        bind=f"127.0.0.1:{port}",
+        interface="udp",
+    )
+    node = plugin_registry.create_node(impl, "ref", cfg)
+    await node.start()
+    # Grab the underlying DaemonNode so tests can access all protocol methods
+    daemon = getattr(node, "_daemon", node)
+    try:
+        yield daemon
+    finally:
+        await node.stop()
